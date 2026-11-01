@@ -91,10 +91,15 @@ bool hv_amcc_init(void)
         ADT_GETPROP(adt, amcc_node, "plane-stride", &stride) != sizeof(stride))
         return false;
 
-    /* T8132 lists all controllers and has no enable-mask property. */
+    /*
+     * T8132 lists all controllers and has no enable-mask property. T8142 has
+     * no enable-mask property either, but per-plane IRQs and the older status
+     * layout (+0x25000 holds the mask, +0x25004 the status in every plane).
+     */
     enabled = ~0U;
     if (!amcc_shared_irqs &&
-        ADT_GETPROP(adt, error_handler_node, "amcc-enable-mask", &enabled) != sizeof(enabled))
+        ADT_GETPROP(adt, error_handler_node, "amcc-enable-mask", &enabled) != sizeof(enabled) &&
+        chip_id != T8142)
         return false;
 
     u32 irq_len;
