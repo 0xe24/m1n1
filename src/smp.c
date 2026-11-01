@@ -162,7 +162,13 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
     if (spin_table[index].flag)
         return;
 
-    if (!cpu_features->apple_sysregs_unlocked &&
+    /*
+     * On T8142 (M5) the cpu-impl-reg block of a powered-off P core is not
+     * accessible (the access never completes), so skip this sanity check there.
+     * iBoot locks every core's RVBAR to the stage-1 base, which is where
+     * chainload places us.
+     */
+    if (!cpu_features->apple_sysregs_unlocked && chip_id != T8142 &&
         (read64(cpu->impl_reg) & RVBAR_ADDR) != (u64)_vectors_start) {
         printf("Failed! \n    RVBAR (=0x%lx) is locked and differs from entry point (=0x%lx)\n",
                read64(cpu->impl_reg) & RVBAR_ADDR, (u64)_vectors_start);
