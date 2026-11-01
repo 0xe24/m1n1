@@ -72,6 +72,23 @@ ifeq ($(RELEASE),1)
 CFG += RELEASE
 endif
 
+# M5 (T8142) bring-up diagnostics, see src/m5diag.h
+ifeq ($(M5DIAG),1)
+CFG += M5DIAG
+endif
+ifeq ($(M5DIAG_NO_MCC),1)
+CFG += M5DIAG_NO_MCC
+endif
+ifeq ($(M5DIAG_NO_SMP),1)
+CFG += M5DIAG_NO_SMP
+endif
+ifeq ($(M5DIAG_EARLY_WDT),1)
+CFG += M5DIAG_EARLY_WDT
+endif
+ifeq ($(M5DIAG_SPIN),1)
+CFG += M5DIAG_SPIN
+endif
+
 # Required for no_std + alloc for now
 export RUSTC_BOOTSTRAP=1
 RUST_LIB := librust.a
@@ -155,6 +172,7 @@ OBJECTS := \
 	devicetree.o \
 	display.o \
 	dockchannel_uart.o \
+	m5diag.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
 	firmware.o \

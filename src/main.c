@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "m5diag.h"
 #include "../build/build_cfg.h"
 #include "../build/build_tag.h"
 
@@ -123,12 +124,14 @@ void run_actions(__maybe_unused u64 lp_sip0)
 
 #ifndef BRINGUP
     if (!usb_up) {
+        m5diag_bar(M5D_USB_START);
         usb_init();
         usb_iodev_init();
     }
 #endif
 
     printf("Running proxy...\n");
+    m5diag_bar(M5D_PROXY);
 
     uartproxy_run(NULL);
 }
@@ -142,10 +145,13 @@ void m1n1_main(void)
     printf("Licensed under the GNU General Public License v2 or later\n\n");
 
     printf("Running in EL%lu\n\n", mrs(CurrentEL) >> 2);
+    m5diag_bar(M5D_MAIN);
 
     firmware_init();
+    m5diag_bar(M5D_FIRMWARE);
 
     heapblock_init();
+    m5diag_bar(M5D_HEAP);
 
 #ifndef BRINGUP
     int node = adt_path_offset(adt, "/chosen/asmb");
@@ -160,14 +166,27 @@ void m1n1_main(void)
 
     if (supports_gxf())
         gxf_init();
+#ifdef M5DIAG_NO_MCC
+    m5diag_bar(M5D_SKIPPED);
+#else
     mcc_init();
+#endif
+    m5diag_bar(M5D_MCC);
     mmu_init();
+    m5diag_bar(M5D_MMU);
     aic_init();
+    m5diag_bar(M5D_AIC);
+#ifdef M5DIAG_NO_SMP
+    m5diag_bar(M5D_SKIPPED);
+#else
     smp_init();
+#endif
+    m5diag_bar(M5D_SMP);
 #endif
     wdt_disable();
 #ifndef BRINGUP
     pmgr_init();
+    m5diag_bar(M5D_PMGR);
 #ifdef USE_FB
     display_init();
     // Kick DCP to sleep, so dodgy monitors which cause reconnect cycles don't cause us to lose the
@@ -182,12 +201,14 @@ void m1n1_main(void)
     fb_set_active(true);
 #endif
 #endif
+    m5diag_bar(M5D_DISPLAY);
 
     cpufreq_fixup();
     sep_init();
 #endif
 
     printf("Initialization complete.\n");
+    m5diag_bar(M5D_INIT_DONE);
 
     run_actions(lp_sip0);
 

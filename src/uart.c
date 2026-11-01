@@ -6,6 +6,7 @@
 #include "iodev.h"
 #include "types.h"
 #include "uart.h"
+#include "m5diag.h"
 #include "uart_regs.h"
 #include "utils.h"
 #include "vsprintf.h"
@@ -44,8 +45,18 @@ void uart_putbyte(u8 c)
     if (!uart_base)
         return;
 
+#ifdef M5DIAG
+    for (int i = 0; !(read32(uart_base + UTRSTAT) & UTRSTAT_TXBE); i++) {
+        if (i > 1000000) {
+            uart_base = 0; /* give up on this console for good */
+            m5diag_bar(M5D_UART_TIMEOUT);
+            return;
+        }
+    }
+#else
     while (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXBE))
         ;
+#endif
 
     write32(uart_base + UTXH, c);
 }
