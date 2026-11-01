@@ -1417,7 +1417,12 @@ class DCPTracer(ASCTracer):
     }
 
     def handle_msg(self, direction, r0, r1):
-        super().handle_msg(direction, r0, r1)
+        # Never stop in the debug shell: a paused guest misses macOS's
+        # 30 s PMP deadline. Log parse failures of unknown (newer) layouts.
+        try:
+            super().handle_msg(direction, r0, r1)
+        except Exception as e:
+            self.log(f"parse error ignored ({e.__class__.__name__}: {e}) r0={r0.value:#x} r1={r1.value:#x}")
         #iomon.poll()
 
 # get get the SID used by DCP from the only child of "dart-dcp*"
