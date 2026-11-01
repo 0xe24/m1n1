@@ -5,11 +5,13 @@
 #include "dockchannel_uart.h"
 #include "exception.h"
 #include "firmware.h"
+#include "m5diag.h"
 #include "smp.h"
 #include "string.h"
 #include "types.h"
 #include "uart.h"
 #include "utils.h"
+#include "wdt.h"
 #include "xnuboot.h"
 
 u64 boot_args_addr;
@@ -164,12 +166,21 @@ void _start_c(void *boot_args, void *base)
     UNUSED(base);
     u32 cpu_id = 0;
 
+    /* M5 diag: first thing, from the raw boot args (before .bss is cleared) */
+    m5diag_bar_ba(boot_args, M5D_ENTRY);
+
     memset64(_bss_start, 0, _bss_end - _bss_start);
     boot_args_addr = (u64)boot_args;
     memcpy(&cur_boot_args, boot_args, sizeof(cur_boot_args));
 
     adt =
         (void *)(((u64)cur_boot_args.devtree) - cur_boot_args.virt_base + cur_boot_args.phys_base);
+
+#ifdef M5DIAG
+    /* Stop the watchdog before anything that might hang (no console yet: printf is a no-op) */
+    wdt_disable();
+    m5diag_bar(M5D_WDT);
+#endif
 
 #ifndef BRINGUP
     int node = adt_path_offset(adt, "/cpus");
@@ -195,16 +206,21 @@ void _start_c(void *boot_args, void *base)
     if (ret < 0) {
         debug_putc('!');
     }
+    m5diag_bar(M5D_UART);
 
     /* Use Dockchannel as a secondary UART for now and ignore failure */
     dockchannel_uart_init();
+    m5diag_bar(M5D_DOCKCHANNEL);
 
     uart_puts("Initializing");
     get_device_info();
+    m5diag_bar(M5D_DEVINFO);
 
     printf("CPU init (MIDR: 0x%lx smp_id:0x%x)...\n", mrs(MIDR_EL1), smp_id());
+    m5diag_bar(M5D_PRINTF);
     init_cpu();
     printf("\n");
+    m5diag_bar(M5D_INIT_CPU);
 
     printf("boot_args at %p\n", boot_args);
 
@@ -212,6 +228,7 @@ void _start_c(void *boot_args, void *base)
     printf("\n");
 
     exception_initialize();
+    m5diag_bar(M5D_EXC_INIT);
     m1n1_main();
 }
 

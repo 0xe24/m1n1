@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "../build/build_cfg.h"
 #include "smp_asm.h"
 #include "soc.h"
 
@@ -68,6 +69,24 @@ _vectors_start:
 .type _start, @function
 _start:
     mov x19, x0
+
+#ifdef M5DIAG_EARLY_WDT
+    /*
+     * M5 diag: stop both watchdogs before anything else, hardcoded from the J813 ADT
+     * (/arm-io/wdt reg[0] 0x3882b0000 + WDT_CTL 0x1c; wdt-version 3 reg[2] 0x3882b8008).
+     * If this code runs at all, the machine stops reset-looping.
+     */
+    ldr x1, =0x3882b001c
+    str wzr, [x1]
+    ldr x1, =0x3882b8008
+    str wzr, [x1]
+    dsb sy
+#endif
+#ifdef M5DIAG_SPIN
+    /* M5 diag: park here. A frozen screen means mBoot ran our code. */
+1:
+    b 1b
+#endif
 
     mov w0, 'm'
     bl debug_putc

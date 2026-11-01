@@ -3,6 +3,7 @@
 #include <stdarg.h>
 
 #include "adt.h"
+#include "m5diag.h"
 #include "iodev.h"
 #include "types.h"
 #include "utils.h"
@@ -37,8 +38,18 @@ void dockchannel_uart_putbyte(u8 c)
     if (!uart_base)
         return;
 
+#ifdef M5DIAG
+    for (int i = 0; read32(uart_base + DATA_TX_FREE) == 0; i++) {
+        if (i > 1000000) {
+            uart_base = 0; /* nobody drains the FIFO: give up on this console */
+            m5diag_bar(M5D_DOCK_TIMEOUT);
+            return;
+        }
+    }
+#else
     while (read32(uart_base + DATA_TX_FREE) == 0)
         ;
+#endif
 
     write32(uart_base + DATA_TX8, c);
 }
