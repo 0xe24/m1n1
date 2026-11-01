@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-import sys, pathlib, traceback
+import os, sys, pathlib, traceback
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
 import argparse, pathlib
@@ -78,7 +78,7 @@ def sptm_mode_arg(val):
     raise ValueError()
 args.sptm_mode = sptm_mode_arg(args.sptm_mode)
 
-u = ProxyUtils(p, heap_size = 128 * 1024 * 1024,
+u = ProxyUtils(p, heap_size = int(os.environ.get("M5_HV_HEAP_MB", "128")) * 1024 * 1024,
                m1n1_heap = 128 * 1024 * 1024)
 
 # Setup counter redirect / AHCR_EL2 as expected by macOS for macho payloads
