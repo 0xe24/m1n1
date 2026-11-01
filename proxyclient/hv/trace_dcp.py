@@ -307,8 +307,13 @@ class EPICEp(AFKEp):
 
     def handle_ipc(self, data, dir=None):
         fd = BytesIO(data)
-        hdr = EPICHeader.parse_stream(fd)
-        sub = EPICSubHeader.parse_stream(fd)
+        try:
+            hdr = EPICHeader.parse_stream(fd)
+            sub = EPICSubHeader.parse_stream(fd)
+        except Exception as e:
+            # Newer firmware (macOS 27) changed the EPIC header: log raw bytes
+            self.log(f"{dir}EPIC header not parsed ({e.__class__.__name__}): {bytes(data[:0x60]).hex()}")
+            return
 
         self.log(f"{dir}Ch {hdr.channel} Type {hdr.type} Ver {hdr.version} Tag {hdr.seq}")
         self.log(f"  Len {sub.length} Ver {sub.version} Cat {sub.category} Type {int(sub.type):#x}/{sub.type} Seq {sub.seq}")
