@@ -315,6 +315,7 @@ static const struct atc_fuse_info atc_fuses_t8112_port1[] = {
 // Order "atc-phy" compatibles in reverse chronologically order to deal with multiple compatible
 // strings in ADT atc-phy nodes.
 static const struct atc_fuse_hw atc_fuses[] = {
+    {"atc-phy,t8142", -1, NULL, 0},
     {"atc-phy,t8130", -1, NULL, 0},
     {"atc-phy,t8132", -1, NULL, 0},
     {"atc-phy,t8122", -1, NULL, 0},
@@ -475,7 +476,8 @@ static int dt_copy_atc_tunables(void *dt, int adt_node, int fdt_node, int port,
     }
 
     if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8122", 0) ||
-        adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0)) {
+        adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0) ||
+        adt_is_compatible_at(adt, adt_node, "atc-phy,t8142", 0)) {
         tunables = &atc_tunables_t8122[0];
         tunable_count = sizeof(atc_tunables_t8122) / sizeof(*atc_tunables_t8122);
     } else if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8130", 0)) {
@@ -493,7 +495,8 @@ static int dt_copy_atc_tunables(void *dt, int adt_node, int fdt_node, int port,
     }
 
     if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8122", 0) ||
-        adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0)) {
+        adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0) ||
+        adt_is_compatible_at(adt, adt_node, "atc-phy,t8142", 0)) {
         static const char *fdt_names[] = {"apple,tunable-lane0-cio", "apple,tunable-lane1-cio"};
         static const u32 lane_offsets[] = {0x9000, 0x10000};
         for (size_t i = 0; i < 2; i++) {
