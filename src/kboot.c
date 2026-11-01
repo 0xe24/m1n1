@@ -10,6 +10,7 @@
 #include "devicetree.h"
 #include "display.h"
 #include "exception.h"
+#include "fb.h"
 #include "firmware.h"
 #include "iodev.h"
 #include "isp.h"
@@ -100,6 +101,15 @@ void get_notchless_fb(u64 *fb_base, u64 *fb_height)
 
     printf("display: Hiding notch, %lux%lu -> %lux%lu (+%lu, 16:%lu)\n", cur_boot_args.video.width,
            cur_boot_args.video.height, cur_boot_args.video.width, new_height, offset, hfrac);
+
+    /*
+     * The hidden rows stay on screen around the notch and nothing in the OS
+     * draws there, so clear whatever iBoot or an earlier stage left in them,
+     * in the console's shadow copy too, which fb_update() writes back.
+     */
+    fb_fill(0, 0, cur_boot_args.video.width, offset, (rgb_t){0, 0, 0});
+    if (cur_boot_args.video.base)
+        memset64((void *)cur_boot_args.video.base, 0, cur_boot_args.video.stride * offset);
 
     *fb_base += cur_boot_args.video.stride * offset;
     *fb_height = new_height;
