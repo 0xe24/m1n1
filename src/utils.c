@@ -130,7 +130,8 @@ bool timeout_expired(u64 timeout)
 void flush_and_reboot(void)
 {
 #ifdef M5DIAG
-    /* keep the screen: show a red bar and halt instead of resetting */
+    /* send the exception dump to the host first, then keep the screen: red bar + halt */
+    iodev_console_flush();
     m5diag_halt(M5D_REBOOT);
 #endif
     iodev_console_flush();
