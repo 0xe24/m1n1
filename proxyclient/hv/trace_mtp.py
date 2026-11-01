@@ -95,21 +95,21 @@ class MTPChannelTracer(DockChannelTracer):
     def init_mon(self):
         pass
         #if self.state.buf is not None:
-            #addr, size = self.dart.iotranslate(1, self.state.buf, self.state.buf_size)[0]
+            #addr, size = self.dart.iotranslate(0, self.state.buf, self.state.buf_size)[0]
             #size = align_up(size, 4)
             #mon.add(addr, size)
 
     def poll_ring(self):
-        wptr = struct.unpack("<I", self.dart.ioread(1, self.state.buf, 4))[0]
+        wptr = struct.unpack("<I", self.dart.ioread(0, self.state.buf, 4))[0]
         rptr = self.state.rptr
         if wptr < rptr:
             size = self.state.buf_size - 8 - rptr
-            d = self.dart.ioread(1, self.state.buf + 8 + rptr, size)
+            d = self.dart.ioread(0, self.state.buf + 8 + rptr, size)
             self.rx_mem_stream.put(d)
             self.state.rptr = rptr = 0
 
         size = wptr - rptr
-        d = self.dart.ioread(1, self.state.buf + 8 + rptr, size)
+        d = self.dart.ioread(0, self.state.buf + 8 + rptr, size)
         self.rx_mem_stream.put(d)
         self.state.rptr = rptr + size
 
@@ -138,7 +138,7 @@ class MTPChannelTracer(DockChannelTracer):
             mtype = None
 
         if mtype == "InitAFEMsg":
-            afe = self.dart.ioread(1, msg.msg.buf_addr, msg.msg.buf_size)
+            afe = self.dart.ioread(0, msg.msg.buf_addr, msg.msg.buf_size)
             chexdump(afe, print_fn=self.log)
             open("afe.bin", "wb").write(afe)
         elif mtype == "InitBufMsg":
