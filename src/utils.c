@@ -6,6 +6,7 @@
 #include "utils.h"
 #include "cpu_regs.h"
 #include "iodev.h"
+#include "m5diag.h"
 #include "smp.h"
 #include "types.h"
 #include "utils.h"
@@ -128,6 +129,10 @@ bool timeout_expired(u64 timeout)
 
 void flush_and_reboot(void)
 {
+#ifdef M5DIAG
+    /* keep the screen: show a red bar and halt instead of resetting */
+    m5diag_halt(M5D_REBOOT);
+#endif
     iodev_console_flush();
     reboot();
 }
