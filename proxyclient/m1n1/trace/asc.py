@@ -254,8 +254,8 @@ class Syslog(EP):
         stride = 0x20 + self.state.entrysize
         log = self.tracer.ioread(buf + msg.INDEX * stride, stride)
         hdr, unk, context, logmsg = struct.unpack(f"<II24s{self.state.entrysize}s", log)
-        context = context.split(b"\x00")[0].decode("ascii")
-        logmsg = logmsg.split(b"\x00")[0].decode("ascii").rstrip("\n")
+        context = context.split(b"\x00")[0].decode("ascii", "replace")
+        logmsg = logmsg.split(b"\x00")[0].decode("ascii", "replace").rstrip("\n")
         self.log(f"* [{context}]{logmsg}")
         return True
 
