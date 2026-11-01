@@ -145,6 +145,21 @@ int dapf_init(const char *path, int index)
         return -1;
     }
 
+    /*
+     * On T8142 (M5) dart-aop/dart-pmp have no DAPF block: their reg[1] is a register
+     * inside PMGR (0x380714000) shared by most DARTs, and programming it as a DAPF
+     * raises an SError. A DAPF block never lives inside PMGR, so skip those.
+     */
+    int pmgr_path[8];
+    u64 pmgr_base, pmgr_size;
+    if (adt_path_offset_trace(adt, "/arm-io/pmgr", pmgr_path) >= 0 &&
+        !adt_get_reg(adt, pmgr_path, "reg", 0, &pmgr_base, &pmgr_size) && base >= pmgr_base &&
+        base < pmgr_base + pmgr_size) {
+        printf("dapf: %s reg[%d] @ 0x%lx is inside PMGR, not a DAPF block; skipping\n", path,
+               index, base);
+        return 0;
+    }
+
     if (adt_is_compatible(adt, node, "dart,t8020")) {
         ret = dapf_init_t8020(path, base, node);
     } else if (adt_is_compatible(adt, node, "dart,t6000")) {
