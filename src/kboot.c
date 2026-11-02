@@ -1449,6 +1449,29 @@ static u64 dart_get_mapping(dart_dev_t *dart, const char *path, u64 paddr, size_
     return iova;
 }
 
+/*
+ * Size of the IOVA-contiguous mapping of [paddr, paddr + max) in @dart, in DART pages,
+ * starting at paddr. Returns @max if the range is not mapped (or no DART is given),
+ * so callers fall back to a single region.
+ */
+static u64 dart_contiguous_size(dart_dev_t *dart, u64 paddr, u64 max)
+{
+    const u64 pg = 0x4000;
+
+    if (!dart)
+        return max;
+
+    u64 iova = dart_search(dart, (void *)paddr);
+    if (DART_IS_ERR(iova))
+        return max;
+
+    u64 len = pg;
+    while (len < max && (u64)dart_translate_silent(dart, iova + len) == paddr + len)
+        len += pg;
+
+    return min(len, max);
+}
+
 static int dt_device_set_reserved_mem(int node, const char *name, uint32_t phandle, u64 iova,
                                       u64 size)
 {
@@ -1653,51 +1676,75 @@ static int dt_add_reserved_regions(const char *dcp_alias, const char *disp_alias
 
     for (unsigned i = 0; i < num_maps; i++) {
         const char *name = maps[i].mem_fdt;
-        char node_name[64];
 
-        snprintf(node_name, sizeof(node_name), "%s@%lx", name, region[i].paddr);
-        int mem_node =
-            dt_get_or_add_reserved_mem(node_name, compat, true, region[i].paddr, region[i].size);
-        if (mem_node < 0)
-            goto err;
+        /*
+         * A carveout can be mapped in pieces at unrelated IOVAs (T8142 dcp_data:
+         * 0xa58000 + 0x8000). "iommu-addresses" maps each entry to the start of the
+         * node's reg, so emit one reserved-memory node per IOVA-contiguous piece,
+         * chunked by the first DART that maps the region.
+         */
+        dart_dev_t *chunk_dart = NULL;
+        if (maps[i].map_dcp && dart_dcp)
+            chunk_dart = dart_dcp;
+        else if (maps[i].map_disp && dart_disp)
+            chunk_dart = dart_disp;
+        else if (maps[i].map_piodma && dart_piodma)
+            chunk_dart = dart_piodma;
 
-        uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
+        u64 off = 0;
+        while (off < region[i].size) {
+            u64 paddr = region[i].paddr + off;
+            u64 size = dart_contiguous_size(chunk_dart, paddr, region[i].size - off);
+            char node_name[64];
 
-        if (maps[i].map_dcp && dart_dcp) {
-            ret = dt_device_set_reserved_mem_from_dart(mem_node, dart_dcp, node_name, dcp_phandle,
-                                                       region[i].paddr, region[i].size);
-            if (ret != 0)
-                goto err;
-        }
-        if (maps[i].map_disp && dart_disp) {
-            ret = dt_device_set_reserved_mem_from_dart(mem_node, dart_disp, node_name, disp_phandle,
-                                                       region[i].paddr, region[i].size);
-            if (ret != 0)
-                goto err;
-        }
-        if (maps[i].map_piodma && dart_piodma) {
-            ret = dt_device_set_reserved_mem_from_dart(
-                mem_node, dart_piodma, node_name, piodma_phandle, region[i].paddr, region[i].size);
-            if (ret != 0)
-                goto err;
-        }
+            snprintf(node_name, sizeof(node_name), "%s@%lx", name, paddr);
+            if (off)
+                printf("FDT: %s: IOVA discontinuity, splitting at 0x%lx\n", name, paddr);
 
-        /* modify device nodes after filling /reserved-memory to avoid
-         * reloading mem_node's offset */
-        if (maps[i].map_dcp && dcp_alias) {
-            ret = dt_device_add_mem_region(dcp_alias, mem_phandle, maps[i].mem_fdt);
-            if (ret < 0)
+            int mem_node = dt_get_or_add_reserved_mem(node_name, compat, true, paddr, size);
+            if (mem_node < 0)
                 goto err;
-        }
-        if (maps[i].map_disp && disp_alias) {
-            ret = dt_device_add_mem_region(disp_alias, mem_phandle, maps[i].mem_fdt);
-            if (ret < 0)
-                goto err;
-        }
-        if (maps[i].map_piodma && piodma_alias) {
-            ret = dt_device_add_mem_region(piodma_alias, mem_phandle, maps[i].mem_fdt);
-            if (ret < 0)
-                goto err;
+
+            uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
+
+            if (maps[i].map_dcp && dart_dcp) {
+                ret = dt_device_set_reserved_mem_from_dart(mem_node, dart_dcp, node_name,
+                                                           dcp_phandle, paddr, size);
+                if (ret != 0)
+                    goto err;
+            }
+            if (maps[i].map_disp && dart_disp) {
+                ret = dt_device_set_reserved_mem_from_dart(mem_node, dart_disp, node_name,
+                                                           disp_phandle, paddr, size);
+                if (ret != 0)
+                    goto err;
+            }
+            if (maps[i].map_piodma && dart_piodma) {
+                ret = dt_device_set_reserved_mem_from_dart(mem_node, dart_piodma, node_name,
+                                                           piodma_phandle, paddr, size);
+                if (ret != 0)
+                    goto err;
+            }
+
+            /* modify device nodes after filling /reserved-memory to avoid
+             * reloading mem_node's offset */
+            if (maps[i].map_dcp && dcp_alias) {
+                ret = dt_device_add_mem_region(dcp_alias, mem_phandle, maps[i].mem_fdt);
+                if (ret < 0)
+                    goto err;
+            }
+            if (maps[i].map_disp && disp_alias) {
+                ret = dt_device_add_mem_region(disp_alias, mem_phandle, maps[i].mem_fdt);
+                if (ret < 0)
+                    goto err;
+            }
+            if (maps[i].map_piodma && piodma_alias) {
+                ret = dt_device_add_mem_region(piodma_alias, mem_phandle, maps[i].mem_fdt);
+                if (ret < 0)
+                    goto err;
+            }
+
+            off += size;
         }
     }
 
@@ -1935,6 +1982,20 @@ static struct disp_mapping disp_reserved_regions_t8112[] = {
     {"region-id-95", "region95", true, false, true},
 };
 
+/*
+ * T8142 (M5): the t8112 set plus region-id-233 (0x20000), which iBoot maps in
+ * dart-dcp between the two pieces of dcp_data; DCP uses it early (crashlog
+ * buffer request) and faults if the OS drops the mapping.
+ */
+static struct disp_mapping disp_reserved_regions_t8142[] = {
+    {"region-id-49", "asc-firmware", true, false, false},
+    {"region-id-50", "dcp_data", true, false, false},
+    {"region-id-57", "region57", true, false, false},
+    {"region-id-94", "region94", true, true, false},
+    {"region-id-95", "region95", true, false, true},
+    {"region-id-233", "region233", true, false, false},
+};
+
 static struct disp_mapping disp_reserved_regions_t600x[] = {
     {"region-id-50", "dcp_data", true, false, false},
     {"region-id-57", "region57", true, false, false},
@@ -2027,6 +2088,12 @@ static int dt_set_display(void)
         ret = dt_carveout_reserved_regions("dcp", "disp0", disp0_piodma_alias,
                                            disp_reserved_regions_t8112,
                                            ARRAY_SIZE(disp_reserved_regions_t8112));
+        if (ret)
+            return ret;
+    } else if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
+        ret = dt_carveout_reserved_regions("dcp", "disp0", disp0_piodma_alias,
+                                           disp_reserved_regions_t8142,
+                                           ARRAY_SIZE(disp_reserved_regions_t8142));
         if (ret)
             return ret;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6000") ||
