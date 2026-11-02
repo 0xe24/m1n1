@@ -141,6 +141,7 @@ enum apcie_type {
     APCIE_T8122 = 2,
     APCIE_T6031 = 3,
     APCIE_T8132 = 4,
+    APCIE_T8142 = 5,
 };
 
 struct reg_info {
@@ -215,6 +216,26 @@ static const struct reg_info regs_t8132 = {
     .fuse_idx = 5,
 };
 
+/*
+ * T8142 (M5): 8 shared regs (ECAM, RC, PHY block, PHY ctrl, PHY IP, AXI2AF, ?, ?) and 6 per port
+ * (config, LTSSM, port PHY, +3/+4/+5: interrupt/AXI glue). Unlike T8122, where reg[2] coalesces
+ * PHY common/PHY/port PHYs, the PHY control register has its own reg[3]; PHY common stays at
+ * reg[2] + 0x4000. Sequence follows macOS 27 (HV trace boot24, NOTES 2026-11-02).
+ */
+static const struct reg_info regs_t8142 = {
+    .type = APCIE_T8142,
+    .compat = APCIE_T8142,
+    .shared_reg_count = 8,
+    .config_idx = 0,
+    .rc_idx = 1,
+    .phy_common_idx = 2,
+    .phy_idx = 3,
+    .phy_ctrl_reset = APCIE_PHY_CTRL_RESET_T8132,
+    .phy_ip_idx = 4,
+    .axi_idx = 5,
+    .fuse_idx = 6,
+};
+
 static const struct reg_info regs_t6031 = {
     .type = APCIE_T6031,
     .compat = APCIE_T8122,
@@ -257,6 +278,7 @@ struct state {
 };
 
 static struct state controllers[NUM_CONTROLLERS];
+
 
 static int pcie_init_controller(int controller, const char *path)
 {
@@ -308,6 +330,10 @@ static int pcie_init_controller(int controller, const char *path)
         fuse_bits = NULL;
         state->pcie_regs = &regs_t8132;
         printf("pcie: Initializing t8132 PCIe controller\n");
+    } else if (adt_is_compatible(adt, adt_offset, "apcie,t8142")) {
+        fuse_bits = NULL;
+        state->pcie_regs = &regs_t8142;
+        printf("pcie: Initializing t8142 PCIe controller\n");
     } else if (adt_is_compatible(adt, adt_offset, "apcie,t6040")) {
         fuse_bits = NULL;
         state->pcie_regs = &regs_t8132;
@@ -392,6 +418,9 @@ static int pcie_init_controller(int controller, const char *path)
         // and with reg[2], [3] and [4] coalesced to reg[2] in the ADT.
         state->phy_base[0] = state->phy_base[0] + 0x8000;
         state->phy_common_base += 0x4000;
+    } else if (state->pcie_regs->type == APCIE_T8142) {
+        // PHY control is its own reg[3]; PHY common is still reg[2] + 0x4000.
+        state->phy_common_base += 0x4000;
     }
 
     for (int phy = 1; phy < state->num_phys; phy++) {
@@ -426,7 +455,10 @@ static int pcie_init_controller(int controller, const char *path)
         return -1;
     }
 
-    if (!adt_getprop(adt, adt_offset, "apcie-axi2af-tunables", NULL)) {
+    if (state->pcie_regs->type == APCIE_T8142) {
+        /* macOS 27 does not apply apcie-axi2af-tunables on T8142 (HV trace boot24). */
+        printf("pcie: Skipping axi2af tunables on t8142\n");
+    } else if (!adt_getprop(adt, adt_offset, "apcie-axi2af-tunables", NULL)) {
         printf("pcie: No axi2af tunables\n");
     } else if (tunables_apply_local(path, "apcie-axi2af-tunables", state->pcie_regs->axi_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-axi2af-tunables", path);
@@ -450,12 +482,16 @@ static int pcie_init_controller(int controller, const char *path)
 
     if (!adt_getprop(adt, adt_offset, "apcie-phy-tunables", NULL)) {
         printf("pcie: No PHY tunables\n");
-    } else if (tunables_apply_local(path, "apcie-phy-tunables", state->pcie_regs->phy_idx)) {
+    } else if (tunables_apply_local(path, "apcie-phy-tunables",
+                                    state->pcie_regs->type == APCIE_T8142
+                                        ? state->pcie_regs->phy_common_idx /* offsets vs reg[2] */
+                                        : state->pcie_regs->phy_idx)) {
         printf("pcie: Error applying %s for %s\n", "apcie-phy-tunables", path);
         return -1;
     }
 
-    if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->type == APCIE_T6031) {
+    if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->type == APCIE_T6031 ||
+        state->pcie_regs->type == APCIE_T8142) {
         if (poll32(state->phy_common_base + APCIE_PHYCMN_CLK, APCIE_PHYCMN_CLK_100MHZ,
                    APCIE_PHYCMN_CLK_100MHZ, 250000)) {
             printf("pcie: Reference clock not available\n");
@@ -486,7 +522,8 @@ static int pcie_init_controller(int controller, const char *path)
             set32(state->rc_base + APCIE_PHYIF_CTRL, APCIE_PHYIF_CTRL_RUN);
             udelay(1);
         } else if (state->pcie_regs->type == APCIE_T602X ||
-                   state->pcie_regs->compat == APCIE_T8122) {
+                   state->pcie_regs->compat == APCIE_T8122 ||
+                   state->pcie_regs->type == APCIE_T8142) {
             set32(state->phy_base[phy] + 4, 0x01);
         }
 
@@ -520,8 +557,31 @@ static int pcie_init_controller(int controller, const char *path)
             return -1;
         }
 
-        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122) {
+        if (state->pcie_regs->type == APCIE_T8142) {
+            /* macOS clears PHY-IP +0x90 bit 16 after the PLL/AUSPMA tunables (not a tunable). */
+            clear32(state->phy_ip_base[phy] + 0x90, BIT(16));
+        }
+
+        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
+            state->pcie_regs->type == APCIE_T8142) {
             set32(state->phy_base[phy] + 4, 0x10);
+        }
+    }
+
+    if (state->pcie_regs->type == APCIE_T8142) {
+        /* macOS order: PHY ready poll, PHY common clock mode, PHY_CTRL bit 27, RC init. */
+        if (poll32(state->phy_base[0] + 0x8, 1, 1, 250000)) {
+            printf("pcie: PHY clock enable timed out\n");
+            return -1;
+        }
+        mask32(state->phy_common_base + APCIE_PHYCMN_CLK, APCIE_PHYCMN_CLK_MODE,
+               FIELD_PREP(APCIE_PHYCMN_CLK_MODE, 1));
+        set32(state->phy_base[0] + APCIE_PHY_CTRL, BIT(27));
+        write32(state->rc_base + 0x54, 0x140);
+        write32(state->rc_base + 0x50, 0x1);
+        if (poll32(state->rc_base + 0x58, 1, 1, 250000)) {
+            printf("pcie: Failed to initialize RC thing\n");
+            return -1;
         }
     }
 
@@ -605,11 +665,11 @@ static int pcie_init_controller(int controller, const char *path)
         }
 
         if (port_reg_cnt >= 5) {
-            if (adt_get_reg(adt, adt_path, "reg",
-                            port * port_reg_cnt + state->pcie_regs->shared_reg_count + 4,
-                            &state->port_intr2axi_base[port], NULL)) {
-                printf("pcie: Error getting reg with index %d for %s\n",
-                       port * port_reg_cnt + state->pcie_regs->shared_reg_count + 4, path);
+            /* T8142: macOS writes the +0x80 enable in per-port reg +3, not +4. */
+            int idx = port * port_reg_cnt + state->pcie_regs->shared_reg_count +
+                      (state->pcie_regs->type == APCIE_T8142 ? 3 : 4);
+            if (adt_get_reg(adt, adt_path, "reg", idx, &state->port_intr2axi_base[port], NULL)) {
+                printf("pcie: Error getting reg with index %d for %s\n", idx, path);
                 return -1;
             }
         } else {
@@ -670,6 +730,33 @@ static int pcie_init_controller(int controller, const char *path)
                 write32(state->port_base[port] + 0x83c, 0x0);
         }
 
+        if (state->pcie_regs->type == APCIE_T8142) {
+            /* Values as written by macOS 27 (differs from T8122 at 0x13c/0x808/0x82c/0x130). */
+            write32(state->port_base[port] + 0x88, 0x110);
+            write32(state->port_base[port] + 0x100, 0xffffffff);
+            write32(state->port_base[port] + 0x148, 0xffffffff);
+            write32(state->port_base[port] + 0x210, 0xffffffff);
+            write32(state->port_base[port] + 0x80, 0x0);
+            write32(state->port_base[port] + 0x84, 0x0);
+            write32(state->port_base[port] + 0x104, 0xfffffff0);
+            write32(state->port_base[port] + 0x124, 0x100);
+            write32(state->port_base[port] + 0x16c, 0x0);
+            write32(state->port_base[port] + 0x13c, 0x0);
+            write32(state->port_base[port] + 0x800, 0x100100);
+            write32(state->port_base[port] + 0x808, 0x1001ff);
+            write32(state->port_base[port] + 0x82c, 0x10000);
+            for (int i = 0; i < 16; i++)
+                write32(state->port_base[port] + 0x3000 + 4 * i, 0);
+            for (int i = 0; i < 256; i++)
+                write32(state->port_base[port] + APCIE_T602X_PORT_MSIMAP + 4 * i, 0);
+            write32(state->port_base[port] + 0x130, 0x3020000);
+            write32(state->port_base[port] + 0x140, 0x10);
+            write32(state->port_base[port] + 0x144, 0x253770);
+            write32(state->port_base[port] + 0x21c, 0x0);
+            write32(state->port_base[port] + 0x834, 0x0);
+            write32(state->port_base[port] + 0x83c, 0x0);
+        }
+
         if (tunables_apply_local_addr(bridge, "apcie-config-tunables", state->port_base[port])) {
             printf("pcie: Error applying %s for %s\n", "apcie-config-tunables", bridge);
             return -1;
@@ -704,6 +791,9 @@ static int pcie_init_controller(int controller, const char *path)
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
 
             set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
+        } else if (state->pcie_regs->type == APCIE_T8142) {
+            /* No port PHY clock requests here: macOS does them after link setup (below). */
+            set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
         } else {
             /* PERSTN */
             set32(state->port_base[port] + APCIE_PORT_RESET, APCIE_PORT_RESET_DIS);
@@ -718,6 +808,17 @@ static int pcie_init_controller(int controller, const char *path)
         if (state->pcie_regs->type == APCIE_T602X && controller != APCIE) {
             write32(state->port_ltssm_base[port] + 0x10, 0x2);
             write32(state->port_ltssm_base[port] + 0x1c, 0x4);
+            set32(state->port_ltssm_base[port] + 0x20, 0x2);
+            write32(state->port_ltssm_base[port] + 0x14, 0x1);
+
+            clear32(state->port_base[port] + APCIE_PORT_APPCLK, 0x100);
+        }
+
+        if (state->pcie_regs->type == APCIE_T8142) {
+            write32(state->port_ltssm_base[port] + 0x10, 0x2);
+            write32(state->port_ltssm_base[port] + 0x1c, 0x8);
+            write32(state->port_ltssm_base[port] + 0x08, 0x3fff);
+            write32(state->port_ltssm_base[port] + 0x0c, 0xffffc000);
             set32(state->port_ltssm_base[port] + 0x20, 0x2);
             write32(state->port_ltssm_base[port] + 0x14, 0x1);
 
@@ -825,6 +926,41 @@ static int pcie_init_controller(int controller, const char *path)
             clear32(state->rc_base + 0x3c, 0x1);
             for (int i = 0; i < 32; i++)
                 write32(state->port_base[port] + APCIE_T602X_PORT_MSIMAP + 4 * i, 0x80000000 | i);
+        }
+
+        if (state->pcie_regs->type == APCIE_T8142) {
+            u64 glue4, glue5;
+            int idx = port * port_reg_cnt + state->pcie_regs->shared_reg_count;
+            if (adt_get_reg(adt, adt_path, "reg", idx + 4, &glue4, NULL) ||
+                adt_get_reg(adt, adt_path, "reg", idx + 5, &glue5, NULL)) {
+                printf("pcie: Error getting port glue regs for %s\n", bridge);
+                return -1;
+            }
+
+            write32(state->port_base[port] + 0x4020, 0x3);
+            write32(state->port_intr2axi_base[port] + 0x80, 0x1);
+            write32(glue4, 0xff01);
+            write32(glue4, 0x8000ff01);
+            write32(glue5, 0x10);
+            for (int i = 0; i < 32; i++)
+                write32(state->port_base[port] + APCIE_T602X_PORT_MSIMAP + 4 * i, 0x80000000 | i);
+
+            /* Port PHY clocks, after link setup as macOS does. */
+            set32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK0REQ);
+            if (poll32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK0ACK,
+                       APCIE_PHY_CTRL_CLK0ACK, 50000)) {
+                printf("pcie: Timeout enabling port PHY CLK0\n");
+                return -1;
+            }
+            set32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK1REQ);
+            if (poll32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK1ACK,
+                       APCIE_PHY_CTRL_CLK1ACK, 50000)) {
+                printf("pcie: Timeout enabling port PHY CLK1\n");
+                return -1;
+            }
+            clear32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x10);
+            set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x200);
+            set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
         }
 
         read32(state->port_base[port] + APCIE_PORT_LINKSTS);
