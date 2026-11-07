@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "hv.h"
+#include "hv_pmu.h"
 #include "assert.h"
 #include "cpu_regs.h"
 #include "exception.h"
@@ -40,6 +41,11 @@ extern int hv_pinned_cpu;
 extern int hv_want_cpu;
 
 static bool time_stealing = true;
+
+void hv_sync_guest_time(void)
+{
+    msr(CNTVOFF_EL2, stolen_time);
+}
 
 static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                           void *extra)
@@ -230,6 +236,8 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     regs[31] = 0;
 
     if (hv_vgic_handle_msr(ctx, reg, rt, is_read))
+        return true;
+    if (hv_pmu_handle_msr(ctx, reg, rt, is_read))
         return true;
 
     /* Don't handle any TLB maintenance here if we're running in emulated SPRR mode */
@@ -482,6 +490,7 @@ static void hv_get_context(struct exc_info *ctx)
     ctx->sp[2] = (u64)ctx;
     ctx->cpu_id = smp_id();
     ctx->mpidr = mrs(MPIDR_EL1);
+    hv_secondary_exception_trace(ctx);
 
     sysop("isb");
 }
@@ -509,7 +518,7 @@ static void hv_exc_exit(struct exc_info *ctx)
     hv_sprr_timer_arm();
     /* reenable PMU counters */
     reg_set(SYS_IMP_APL_PMCR0, PERCPU(exc_entry_pmcr0_cnt));
-    msr(CNTVOFF_EL2, stolen_time);
+    hv_sync_guest_time();
     spin_unlock(&bhl);
     hv_maybe_exit();
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(smp_id()), __ATOMIC_ACQUIRE);
@@ -633,6 +642,11 @@ bool hv_exc_sync(struct exc_info *ctx)
     bool protect_elr = false;
 
     switch (ec) {
+        case ESR_EC_BKPT_LOWER:
+        case ESR_EC_SSTEP_LOWER:
+            /* Instruction probing uses the shared fault guard: hold bhl. */
+            handled = protect_elr = hv_pmu_handle_debug(ctx, ec);
+            break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');
             handled = hv_handle_dabort(ctx);

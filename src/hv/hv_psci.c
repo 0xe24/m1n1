@@ -54,6 +54,7 @@ extern u64 hv_cpus_in_guest;
 extern spinlock_t bhl;
 
 bool hv_psci_enabled = false;
+static bool psci_pause_on_reset;
 
 static volatile enum psci_cpu_state psci_state[MAX_CPUS];
 static volatile u64 psci_entry[MAX_CPUS];
@@ -61,9 +62,10 @@ static volatile u64 psci_context[MAX_CPUS];
 static volatile bool psci_parked[MAX_CPUS]; // CPU is spinning in hv_psci_park()
 static u64 psci_start_regs[MAX_CPUS][4];    // hv_start_secondary() reads these asynchronously
 
-void hv_psci_set_enabled(bool enabled)
+void hv_psci_set_enabled(u64 flags)
 {
-    hv_psci_enabled = enabled;
+    hv_psci_enabled = flags & 1;
+    psci_pause_on_reset = flags & 2;
 }
 
 void hv_psci_start(void)
@@ -115,6 +117,16 @@ void hv_psci_idle(void)
     }
 }
 
+void hv_psci_reset_cpu_state(void)
+{
+    /* CPU_ON must enter with translation and caches disabled, including the
+     * first start. EL1 state inherited from firmware is not a PSCI reset state. */
+    msr(SYS_SCTLR_EL12, mrs(SYS_SCTLR_EL12) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
+    msr(CNTP_CTL_EL02, 0);
+    msr(CNTV_CTL_EL02, 0);
+    sysop("isb");
+}
+
 /*
  * CPU_OFF: stay in EL2 (no locks held) until CPU_ON names this CPU again, then enter the guest
  * at the new entry point with a fresh EL1 state.
@@ -133,9 +145,7 @@ static void hv_psci_park(struct exc_info *ctx)
 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
-    /* EL1 MMU and caches off, as PSCI requires for the entry point */
-    msr(SYS_SCTLR_EL12, mrs(SYS_SCTLR_EL12) & ~(SCTLR_M | SCTLR_C | SCTLR_I));
-    sysop("isb");
+    hv_psci_reset_cpu_state();
 
     memset(ctx->regs, 0, sizeof(u64) * 31);
     ctx->regs[0] = psci_context[cpu];
@@ -157,13 +167,17 @@ static s64 psci_cpu_on(u64 mpidr, u64 entry, u64 context)
 {
     int cpu = psci_find_cpu(mpidr);
 
-    if (cpu < 0)
+    if (cpu < 0) {
+        printf("PSCI: CPU_ON invalid MPIDR 0x%lx\n", mpidr);
         return PSCI_RET_INVALID_PARAMS;
+    }
     if (entry & 3)
         return PSCI_RET_INVALID_PARAMS;
 
     switch (psci_state[cpu]) {
         case PSCI_STATE_ON:
+            printf("PSCI: CPU_ON CPU %d (MPIDR 0x%lx) already on, caller CPU %d\n", cpu,
+                   mpidr, smp_id());
             return PSCI_RET_ALREADY_ON;
         case PSCI_STATE_ON_PENDING:
             return PSCI_RET_ON_PENDING;
@@ -314,6 +328,10 @@ bool hv_psci_handle(struct exc_info *ctx)
             break;
         case PSCI_SYSTEM_RESET:
             printf("PSCI: SYSTEM_RESET from CPU %d\n", smp_id());
+            if (psci_pause_on_reset) {
+                printf("PSCI: reset paused for host inspection\n");
+                return false;
+            }
             hv_vnvme_shutdown();
             iodev_console_flush();
             reboot();

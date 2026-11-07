@@ -26,6 +26,7 @@
 #include "cpu_regs.h"
 #include "exception.h"
 #include "hv.h"
+#include "hv_pmu.h"
 #include "smp.h"
 #include "utils.h"
 
@@ -622,6 +623,8 @@ static bool vgic_read_id(u64 reg, u64 *out)
         val |= FIELD_PREP(PFR0_GIC, 1); // GICv3 system register interface
     } else if (reg == SYSREG_ISS(SYS_ID_AA64PFR1_EL1)) {
         val &= ~PFR1_MTE; // no MTE for the guest
+    } else if (reg == SYSREG_ISS(SYS_ID_AA64DFR0_EL1)) {
+        val = hv_pmu_guest_dfr0(val);
     }
 
     *out = val;
