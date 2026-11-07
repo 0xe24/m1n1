@@ -29,11 +29,11 @@
 #define SMCCC_VERSION          0x80000000
 #define SMCCC_ARCH_FEATURES    0x80000001
 
-#define PSCI_RET_SUCCESS         0
-#define PSCI_RET_NOT_SUPPORTED   -1
-#define PSCI_RET_INVALID_PARAMS  -2
-#define PSCI_RET_ALREADY_ON      -4
-#define PSCI_RET_ON_PENDING      -5
+#define PSCI_RET_SUCCESS          0
+#define PSCI_RET_NOT_SUPPORTED    -1
+#define PSCI_RET_INVALID_PARAMS   -2
+#define PSCI_RET_ALREADY_ON       -4
+#define PSCI_RET_ON_PENDING       -5
 #define PSCI_RET_INTERNAL_FAILURE -6
 
 #define MPIDR_AFF_MASK 0xff00ffffffUL
@@ -49,6 +49,9 @@ enum psci_cpu_state {
     PSCI_STATE_ON,
     PSCI_STATE_ON_PENDING, // parked, CPU_ON issued, not yet back in the guest
 };
+
+extern u64 hv_cpus_in_guest;
+extern spinlock_t bhl;
 
 bool hv_psci_enabled = false;
 
@@ -121,6 +124,8 @@ static void hv_psci_park(struct exc_info *ctx)
     int cpu = smp_id();
 
     psci_parked[cpu] = true;
+    // A parked CPU is not in the guest: don't make HV rendezvous (proxy entry) wait for it
+    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(cpu), __ATOMIC_ACQUIRE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
     while (psci_state[cpu] != PSCI_STATE_ON_PENDING)
@@ -141,6 +146,11 @@ static void hv_psci_park(struct exc_info *ctx)
 
     psci_parked[cpu] = false;
     psci_state[cpu] = PSCI_STATE_ON;
+
+    // Re-enter the guest only when no other CPU holds the HV (e.g. sits in the proxy)
+    spin_lock(&bhl);
+    spin_unlock(&bhl);
+    __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
 }
 
 static s64 psci_cpu_on(u64 mpidr, u64 entry, u64 context)
@@ -295,8 +305,8 @@ bool hv_psci_handle(struct exc_info *ctx)
     switch (fn) {
         case PSCI_CPU_ON_32:
         case PSCI_CPU_ON_64:
-            ret = psci_cpu_on(psci_arg(ctx, 1, is32), psci_arg(ctx, 2, is32),
-                              psci_arg(ctx, 3, is32));
+            ret =
+                psci_cpu_on(psci_arg(ctx, 1, is32), psci_arg(ctx, 2, is32), psci_arg(ctx, 3, is32));
             break;
         case PSCI_AFFINITY_INFO_32:
         case PSCI_AFFINITY_INFO_64:
