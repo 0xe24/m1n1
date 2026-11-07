@@ -142,6 +142,17 @@ bool hv_cpu_power_init(void);
 void hv_start(void *entry, u64 regs[4]);
 void hv_start_secondary(int cpu, void *entry, u64 regs[4]);
 void hv_exit_cpu(int cpu);
+bool hv_cpu_should_exit(int cpu);
+
+/* PSCI / WFI trap (Windows guests) */
+extern bool hv_psci_enabled;
+void hv_psci_set_enabled(bool enabled);
+void hv_psci_start(void);
+void hv_psci_idle(void);
+bool hv_psci_vcpu_pending(int cpu);
+bool hv_psci_handle_unlocked(struct exc_info *ctx);
+bool hv_psci_handle(struct exc_info *ctx);
+bool hv_psci_handle_wfx(struct exc_info *ctx);
 void hv_rendezvous(void);
 bool hv_switch_cpu(int cpu);
 void hv_pin_cpu(int cpu);

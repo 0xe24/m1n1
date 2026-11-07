@@ -569,8 +569,31 @@ bool hv_exc_sync(struct exc_info *ctx)
                     break;
             }
             break;
+        case ESR_EC_WFI:
+            // Trapped WFI/WFE (PSCI mode only): ELR points at the instruction
+            handled = hv_psci_handle_wfx(ctx);
+            break;
+        case ESR_EC_SMC:
+            // Trapped SMC (HCR_EL2.TSC): ELR points at the SMC instruction. Step past it first,
+            // since CPU_OFF may replace ELR with a new entry point.
+            if (FIELD_GET(ESR_ISS, ctx->esr) == 0) {
+                ctx->elr += 4;
+                hv_set_elr(ctx->elr);
+                if (hv_psci_handle_unlocked(ctx)) {
+                    hv_wdt_breadcrumb('s');
+                    return do_gexit;
+                }
+                ctx->elr -= 4;
+                hv_set_elr(ctx->elr);
+            }
+            break;
         case ESR_EC_HVC:
             hv_wdt_breadcrumb('h');
+            if (FIELD_GET(ESR_ISS, ctx->esr) == 0 && hv_psci_handle_unlocked(ctx)) {
+                // HVC leaves ELR past the instruction; PSCI may have replaced ELR/SPSR
+                hv_wdt_breadcrumb('s');
+                return do_gexit;
+            }
             if (hv_hvc_dispatch_unlocked(ctx, FIELD_GET(ESR_ISS, ctx->esr))) {
                 hv_wdt_breadcrumb('s');
                 return do_gexit;
@@ -627,9 +650,16 @@ bool hv_exc_sync(struct exc_info *ctx)
                         handled = protect_elr = true;
             }
             break;
+        case ESR_EC_SMC:
+            if (FIELD_GET(ESR_ISS, ctx->esr) == 0)
+                handled = hv_psci_handle(ctx);
+            break;
         case ESR_EC_HVC:
             hv_wdt_breadcrumb('H');
-            handled = hv_hvc_dispatch(ctx, FIELD_GET(ESR_ISS, ctx->esr));
+            if (FIELD_GET(ESR_ISS, ctx->esr) == 0 && hv_psci_handle(ctx))
+                handled = true;
+            else
+                handled = hv_hvc_dispatch(ctx, FIELD_GET(ESR_ISS, ctx->esr));
             protect_elr = true; // HVC alread leaves ELR past the instruction
             break;
     }
