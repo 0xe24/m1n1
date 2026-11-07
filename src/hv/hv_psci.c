@@ -321,7 +321,9 @@ bool hv_psci_handle(struct exc_info *ctx)
             printf("PSCI: SYSTEM_OFF from CPU %d\n", smp_id());
             return false;
         default:
-            printf("PSCI: unsupported function 0x%x\n", fn);
+            // 0x84000050..: Arm TRNG ABI, probed by edk2's RngDxe
+            if ((fn & ~0x4000000fU) != 0x84000050)
+                printf("PSCI: unsupported function 0x%x\n", fn);
             ret = PSCI_RET_NOT_SUPPORTED;
             break;
     }

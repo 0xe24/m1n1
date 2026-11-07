@@ -562,6 +562,16 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_HV_VGIC_INJECT:
             reply->retval = hv_vgic_inject(request->args[0], request->args[1]);
             break;
+        case P_HV_MAP_UART16550:
+            reply->retval = hv_map_uart16550(request->args[0]);
+            break;
+        case P_HV_GET_MPIDR: // MPIDR of a CPU m1n1 brought up (boot CPU or alive secondary), else 0
+            if (request->args[0] < MAX_CPUS &&
+                ((int)request->args[0] == boot_cpu_idx || smp_is_alive(request->args[0])))
+                reply->retval = smp_get_mpidr(request->args[0]) | BIT(63);
+            else
+                reply->retval = 0;
+            break;
 
         case P_FB_INIT:
             fb_init(request->args[0]);
