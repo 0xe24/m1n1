@@ -138,6 +138,7 @@ struct virq {
     bool active;
     bool edge;
     bool hw;   // backed by an AIC source
+    bool sw_source, sw_level; // persistent line from an emulated peripheral
     u8 target; // CPU index (SPIs)
     u8 aic_die;
     u16 aic_num;
@@ -414,7 +415,8 @@ void hv_vgic_flush(void)
             continue;
         u32 state = FIELD_GET(ICH_LR_STATE, lr);
         irq->active = state & LR_STATE_ACT;
-        irq->pending = (state & LR_STATE_PEND) || irq->pend_req;
+        irq->pending = irq->sw_source ? irq->sw_level && !irq->active :
+                                       (state & LR_STATE_PEND) || irq->pend_req;
         irq->pend_req = false;
         vgic_update(cpu, intid, irq);
     }
@@ -468,7 +470,7 @@ void hv_vgic_flush(void)
         u64 lr = FIELD_PREP(ICH_LR_VINTID, intid) | FIELD_PREP(ICH_LR_PRIORITY, irq->prio) |
                  ICH_LR_GROUP | FIELD_PREP(ICH_LR_STATE, state);
         // Level sources need to know when the guest is done with them
-        if (irq->hw || intid == PPI_VTIMER || intid == PPI_PTIMER)
+        if (irq->hw || irq->sw_source || intid == PPI_VTIMER || intid == PPI_PTIMER)
             lr |= ICH_LR_EOI;
         lr_write(n, lr);
         vc->lr_intid[n] = intid;
@@ -1041,6 +1043,28 @@ int hv_vgic_inject(u32 cpu, u32 intid)
         return -1;
     spin_lock(&vgic_lock);
     vgic_raise(cpu, intid);
+    spin_unlock(&vgic_lock);
+    return 0;
+}
+
+/* INTx and other emulated level sources. Re-sample after guest EOI; retract a pending LR on
+ * deassertion. Unlike inject(), repeated assertions must not create extra pending edges. */
+int hv_vgic_set_irq(u32 intid, bool level)
+{
+    if (!hv_vgic_enabled || intid < FIRST_SPI || intid > LAST_SPI)
+        return -1;
+    spin_lock(&vgic_lock);
+    struct virq *irq = &vgic_spi[intid];
+    if (irq->hw) {
+        spin_unlock(&vgic_lock);
+        return -1;
+    }
+    irq->sw_source = true;
+    irq->sw_level = level;
+    irq->pending = level && !irq->active;
+    irq->pend_req = false;
+    vgic_update(0, intid, irq);
+    kick(irq->target); // also fold/retract a stale LR on a remote CPU
     spin_unlock(&vgic_lock);
     return 0;
 }

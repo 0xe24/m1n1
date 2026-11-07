@@ -156,6 +156,7 @@ typedef enum {
     P_HV_VGIC_INJECT,
     P_HV_MAP_UART16550,
     P_HV_GET_MPIDR,
+    P_HV_MAP_VNVME,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,

@@ -127,6 +127,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             put_simd_state_masked((void *)request->args[0], request->args[1]);
             break;
         case P_REBOOT:
+            hv_vnvme_shutdown();
             reboot();
             break;
         case P_SLEEP:
@@ -576,6 +577,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 reply->retval = smp_get_mpidr(request->args[0]) | BIT(63);
             else
                 reply->retval = 0;
+            break;
+
+        case P_HV_MAP_VNVME:
+            reply->retval = hv_map_vnvme((const struct hv_vnvme_conf *)request->args[0]);
             break;
 
         case P_FB_INIT:
