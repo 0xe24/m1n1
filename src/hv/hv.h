@@ -17,6 +17,16 @@ enum hv_sptm_mode {
 extern enum hv_sptm_mode hv_sptm_mode;
 void hv_sptm_set_mode(enum hv_sptm_mode mode);
 
+/* Memory-only breadcrumbs: a console flush or exception lock can itself stall. */
+struct hv_secondary_trace {
+    u64 parent_stage, cpu_stage, entry, sctlr, vbar, tcr;
+    u64 cnthctl, cntp_ctl, cntv_ctl, mdcr, mdscr;
+    u64 first_elr, first_esr, first_spsr, lock_owner;
+};
+extern volatile struct hv_secondary_trace hv_secondary_trace[];
+void hv_secondary_exception_trace(struct exc_info *ctx);
+void hv_sync_guest_time(void);
+
 typedef bool(hv_hook_t)(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
 
 #define MMIO_EVT_ATTR  GENMASK(31, 24)
@@ -94,6 +104,8 @@ int hv_map_uart16550(u64 base);
 struct hv_vnvme_conf;
 int hv_map_vnvme(const struct hv_vnvme_conf *conf);
 void hv_vnvme_shutdown(void);
+struct hv_vfb_conf;
+int hv_map_vfb(const struct hv_vfb_conf *conf);
 struct virtio_conf;
 void hv_map_virtio(u64 base, struct virtio_conf *conf);
 void virtio_put_buffer(u64 base, int qu, u32 id, u32 len);
@@ -150,8 +162,10 @@ bool hv_cpu_should_exit(int cpu);
 
 /* PSCI / WFI trap (Windows guests) */
 extern bool hv_psci_enabled;
-void hv_psci_set_enabled(bool enabled);
+/* Bit 0 enables PSCI; bit 1 pauses in the host shell before SYSTEM_RESET. */
+void hv_psci_set_enabled(u64 flags);
 void hv_psci_start(void);
+void hv_psci_reset_cpu_state(void);
 void hv_psci_idle(void);
 bool hv_psci_vcpu_pending(int cpu);
 bool hv_psci_handle_unlocked(struct exc_info *ctx);
