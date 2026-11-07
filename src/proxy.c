@@ -558,6 +558,15 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_HV_SET_PSCI:
             hv_psci_set_enabled(request->args[0]);
             break;
+        case P_HV_VGIC_INIT:
+            reply->retval = hv_vgic_init(request->args[0], request->args[1], request->args[2]);
+            break;
+        case P_HV_VGIC_MAP_IRQ:
+            reply->retval = hv_vgic_map_irq(request->args[0], request->args[1], request->args[2]);
+            break;
+        case P_HV_VGIC_INJECT:
+            reply->retval = hv_vgic_inject(request->args[0], request->args[1]);
+            break;
 
         case P_FB_INIT:
             fb_init(request->args[0]);

@@ -153,6 +153,17 @@ bool hv_psci_vcpu_pending(int cpu);
 bool hv_psci_handle_unlocked(struct exc_info *ctx);
 bool hv_psci_handle(struct exc_info *ctx);
 bool hv_psci_handle_wfx(struct exc_info *ctx);
+
+/* vGICv3 (Windows guests) */
+extern bool hv_vgic_enabled;
+int hv_vgic_init(u64 gicd, u64 gicr, u64 flags);
+int hv_vgic_map_irq(u32 intid, u32 die, u32 num);
+int hv_vgic_inject(u32 cpu, u32 intid);
+void hv_vgic_cpu_init(void);
+void hv_vgic_flush(void);
+void hv_vgic_handle_irq(void);
+bool hv_vgic_handle_msr(struct exc_info *ctx, u64 reg, u64 rt, bool is_read);
+bool hv_vgic_trap_id(void);
 void hv_rendezvous(void);
 bool hv_switch_cpu(int cpu);
 void hv_pin_cpu(int cpu);
