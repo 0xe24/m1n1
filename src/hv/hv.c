@@ -247,6 +247,14 @@ void hv_start(void *entry, u64 regs[4])
     if (gxf_enabled())
         gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
 
+    if (hv_vgic_enabled) {
+        // Physical IRQs to EL2 (enables the guest ICV_* interface); optionally trap ID regs
+        hv_write_hcr(mrs(HCR_EL2) | HCR_IMO | (hv_vgic_trap_id() ? HCR_TID3 : 0));
+        hv_vgic_cpu_init();
+    } else {
+        hv_write_hcr(mrs(HCR_EL2) & ~(HCR_IMO | HCR_TID3));
+    }
+
     if (hv_psci_enabled) {
         hv_psci_start();
         // PSCI over SMC, and WFI/WFE idled in EL2 (WFI can lose core state on M4/M5)
@@ -363,6 +371,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
         reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
 
     hv_enable_sme_zt0();
+    hv_vgic_cpu_init();
 
     // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
     sysop("isb");

@@ -670,6 +670,9 @@ class M1N1Proxy(Reloadable):
     P_HV_SPTM_SET_MODE = 0xc11
     P_HV_SPRR_SET_POOL = 0xc12
     P_HV_SET_PSCI = 0xc13
+    P_HV_VGIC_INIT = 0xc14
+    P_HV_VGIC_MAP_IRQ = 0xc15
+    P_HV_VGIC_INJECT = 0xc16
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1165,6 +1168,15 @@ class M1N1Proxy(Reloadable):
 
     def hv_set_psci(self, enabled):
         return self.request(self.P_HV_SET_PSCI, int(bool(enabled)))
+
+    def hv_vgic_init(self, gicd, gicr, trap_id=False):
+        return self.request(self.P_HV_VGIC_INIT, gicd, gicr, int(bool(trap_id)))
+
+    def hv_vgic_map_irq(self, intid, die, num):
+        return self.request(self.P_HV_VGIC_MAP_IRQ, intid, die, num)
+
+    def hv_vgic_inject(self, cpu, intid):
+        return self.request(self.P_HV_VGIC_INJECT, cpu, intid)
 
     def hv_sprr_set_pool(self, base, size):
         return self.request(self.P_HV_SPRR_SET_POOL, base, size)

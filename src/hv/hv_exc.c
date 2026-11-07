@@ -155,6 +155,14 @@ void hv_update_fiq(void)
     u64 hcr = mrs(HCR_EL2);
     bool fiq_pending = false;
 
+    if (hv_vgic_enabled) {
+        // Timers, IPIs and device IRQs all go through the vGIC list registers
+        hv_vgic_flush();
+        if (hcr & HCR_VF)
+            hv_write_hcr(hcr & ~HCR_VF);
+        return;
+    }
+
     if (mrs(CNTP_CTL_EL02) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
         fiq_pending = true;
         reg_clr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, VM_TMR_FIQ_ENA_ENA_P);
@@ -220,6 +228,9 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     u64 *regs = ctx->regs;
 
     regs[31] = 0;
+
+    if (hv_vgic_handle_msr(ctx, reg, rt, is_read))
+        return true;
 
     /* Don't handle any TLB maintenance here if we're running in emulated SPRR mode */
     u64 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
@@ -575,6 +586,7 @@ bool hv_exc_sync(struct exc_info *ctx)
                 ctx->elr += 4;
                 hv_set_elr(ctx->elr);
                 if (hv_psci_handle_unlocked(ctx)) {
+                    hv_update_fiq();
                     hv_wdt_breadcrumb('s');
                     return do_gexit;
                 }
@@ -586,6 +598,7 @@ bool hv_exc_sync(struct exc_info *ctx)
             hv_wdt_breadcrumb('h');
             if (FIELD_GET(ESR_ISS, ctx->esr) == 0 && hv_psci_handle_unlocked(ctx)) {
                 // HVC leaves ELR past the instruction; PSCI may have replaced ELR/SPSR
+                hv_update_fiq();
                 hv_wdt_breadcrumb('s');
                 return do_gexit;
             }
@@ -674,6 +687,13 @@ bool hv_exc_sync(struct exc_info *ctx)
 
 void hv_exc_irq(struct exc_info *ctx)
 {
+    if (hv_vgic_enabled) {
+        // Physical IRQ (HCR_EL2.IMO): AIC -> virtual SPI, no lock / proxy round trip
+        hv_vgic_handle_irq();
+        hv_update_fiq();
+        return;
+    }
+
     hv_wdt_breadcrumb('I');
     hv_get_context(ctx);
     hv_exc_entry();
