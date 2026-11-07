@@ -677,6 +677,8 @@ class M1N1Proxy(Reloadable):
     P_HV_VGIC_INIT = 0xc15
     P_HV_VGIC_MAP_IRQ = 0xc16
     P_HV_VGIC_INJECT = 0xc17
+    P_HV_MAP_UART16550 = 0xc18
+    P_HV_GET_MPIDR = 0xc19
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1185,6 +1187,12 @@ class M1N1Proxy(Reloadable):
 
     def hv_vgic_inject(self, cpu, intid):
         return self.request(self.P_HV_VGIC_INJECT, cpu, intid)
+
+    def hv_map_uart16550(self, base):
+        return self.request(self.P_HV_MAP_UART16550, base)
+
+    def hv_get_mpidr(self, cpu):
+        return self.request(self.P_HV_GET_MPIDR, cpu)
 
     def hv_sprr_set_pool(self, base, size):
         return self.request(self.P_HV_SPRR_SET_POOL, base, size)
