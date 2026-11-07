@@ -247,6 +247,14 @@ void hv_start(void *entry, u64 regs[4])
     if (gxf_enabled())
         gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
 
+    if (hv_psci_enabled) {
+        hv_psci_start();
+        // PSCI over SMC, and WFI/WFE idled in EL2 (WFI can lose core state on M4/M5)
+        hv_write_hcr(mrs(HCR_EL2) | HCR_TSC | HCR_TWI | HCR_TWE);
+    } else {
+        hv_write_hcr(mrs(HCR_EL2) & ~(HCR_TSC | HCR_TWI | HCR_TWE));
+    }
+
     hv_secondary_info.hcr = mrs(HCR_EL2);
     hv_secondary_info.hacr = mrs(HACR_EL2);
     hv_secondary_info.vtcr = mrs(VTCR_EL2);
@@ -400,6 +408,11 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
 
     iodev_console_flush();
     smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)regs, 0, 0);
+}
+
+bool hv_cpu_should_exit(int cpu)
+{
+    return __atomic_load_n(&hv_should_exit[cpu], __ATOMIC_ACQUIRE);
 }
 
 void hv_exit_cpu(int cpu)

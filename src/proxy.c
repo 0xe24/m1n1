@@ -550,6 +550,9 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_HV_SPRR_SET_POOL:
             hv_sprr_set_pool(request->args[0], request->args[1]);
             break;
+        case P_HV_SET_PSCI:
+            hv_psci_set_enabled(request->args[0]);
+            break;
 
         case P_FB_INIT:
             fb_init(request->args[0]);
