@@ -155,6 +155,7 @@ typedef enum {
     P_HV_MAP_UART16550,
     P_HV_GET_MPIDR,
     P_HV_MAP_VNVME,
+    P_HV_MAP_VFB,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,
@@ -173,6 +174,8 @@ typedef enum {
     P_NVME_SHUTDOWN,
     P_NVME_READ,
     P_NVME_FLUSH,
+    P_NVME_SET_WRITE_WINDOW,
+    P_NVME_RW,
 
     P_MCC_GET_CARVEOUTS = 0x1000,
 

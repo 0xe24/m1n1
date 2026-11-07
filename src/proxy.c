@@ -17,6 +17,8 @@
 #include "mcc.h"
 #include "memory.h"
 #include "nvme.h"
+
+static u64 nvme_write_window_base, nvme_write_window_count;
 #include "pcie.h"
 #include "pmgr.h"
 #include "smp.h"
@@ -578,6 +580,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = hv_map_vnvme((const struct hv_vnvme_conf *)request->args[0]);
             break;
 
+        case P_HV_MAP_VFB:
+            reply->retval = hv_map_vfb((const struct hv_vfb_conf *)request->args[0]);
+            break;
+
         case P_FB_INIT:
             fb_init(request->args[0]);
             break;
@@ -629,6 +635,25 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_NVME_FLUSH:
             reply->retval = nvme_flush(request->args[0]);
             break;
+        case P_NVME_SET_WRITE_WINDOW:
+            /* LBA range host-side writes may touch (count 0 = no writes) */
+            nvme_write_window_base = request->args[0];
+            nvme_write_window_count = request->args[1];
+            break;
+        case P_NVME_RW: {
+            /* args: write, lba, nblocks (1-based), prp1, prp2; nsid 1. Returns NVMe status or -1. */
+            bool write = request->args[0];
+            u64 lba = request->args[1], n = request->args[2];
+            if (write && (!nvme_write_window_count || lba < nvme_write_window_base ||
+                          n > nvme_write_window_count ||
+                          lba - nvme_write_window_base > nvme_write_window_count - n)) {
+                printf("nvme: refused write LBA 0x%lx+%lu outside the write window\n", lba, n);
+                reply->retval = -2;
+                break;
+            }
+            reply->retval = nvme_rw(1, write, lba, n, request->args[3], request->args[4]);
+            break;
+        }
 
         case P_MCC_GET_CARVEOUTS:
             reply->retval = (u64)mcc_carveouts;

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "hv.h"
+#include "hv_pmu.h"
+#include "hv_vfb.h"
 #include "adt.h"
 #include "assert.h"
 #include "cpu_regs.h"
@@ -37,6 +39,19 @@ static bool hv_should_exit[MAX_CPUS];
 bool hv_started_cpus[MAX_CPUS];
 u64 hv_cpus_in_guest;
 u64 hv_saved_sp[MAX_CPUS];
+volatile struct hv_secondary_trace hv_secondary_trace[MAX_CPUS];
+
+void hv_secondary_exception_trace(struct exc_info *ctx)
+{
+    volatile struct hv_secondary_trace *trace = &hv_secondary_trace[smp_id()];
+    if (trace->cpu_stage != 3)
+        return;
+    trace->first_elr = ctx->elr;
+    trace->first_esr = ctx->esr;
+    trace->first_spsr = ctx->spsr;
+    trace->lock_owner = __atomic_load_n(&bhl.lock, __ATOMIC_ACQUIRE);
+    trace->cpu_stage = 4;
+}
 
 static u64 hv_cpu_state_regs[MAX_CPUS];
 
@@ -138,6 +153,7 @@ void hv_sptm_set_mode(enum hv_sptm_mode mode)
 
 void hv_init(void)
 {
+    hv_map_vfb(NULL);
     pcie_shutdown();
     // Make sure we wake up DCP if we put it to sleep, just quiesce it to match ADT
     if (display_is_external && display_start_dcp() >= 0)
@@ -238,6 +254,7 @@ void hv_start(void *entry, u64 regs[4])
 
     memset(hv_should_exit, 0, sizeof(hv_should_exit));
     memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
+    memset((void *)hv_secondary_trace, 0, sizeof(hv_secondary_trace));
 
     hv_started_cpus[boot_cpu_idx] = true;
 
@@ -257,9 +274,12 @@ void hv_start(void *entry, u64 regs[4])
 
     if (hv_psci_enabled) {
         hv_psci_start();
+        if (!hv_pmu_start(chip_id == T8142))
+            return;
         // PSCI over SMC, and WFI/WFE idled in EL2 (WFI can lose core state on M4/M5)
         hv_write_hcr(mrs(HCR_EL2) | HCR_TSC | HCR_TWI | HCR_TWE);
     } else {
+        hv_pmu_start(false);
         hv_write_hcr(mrs(HCR_EL2) & ~(HCR_TSC | HCR_TWI | HCR_TWE));
     }
 
@@ -293,6 +313,7 @@ void hv_start(void *entry, u64 regs[4])
 
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
 
+    hv_pmu_cpu_exit();
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     spin_lock(&bhl);
 
@@ -339,6 +360,17 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     msr(VTTBR_EL2, info->vttbr);
     msr(MDCR_EL2, info->mdcr);
     msr(MDSCR_EL1, info->mdscr);
+    volatile struct hv_secondary_trace *trace = &hv_secondary_trace[smp_id()];
+    trace->sctlr = mrs(SYS_SCTLR_EL12);
+    trace->vbar = mrs(VBAR_EL12);
+    trace->tcr = mrs(TCR_EL12);
+    trace->cnthctl = mrs(CNTHCTL_EL2);
+    trace->cntp_ctl = mrs(CNTP_CTL_EL0);
+    trace->cntv_ctl = mrs(CNTV_CTL_EL0);
+    trace->mdcr = mrs(MDCR_EL2);
+    trace->mdscr = mrs(MDSCR_EL1);
+    trace->cpu_stage = 2;
+    hv_pmu_cpu_init();
 
     if (cpu_features->apple_sysregs_unlocked) {
         msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
@@ -385,8 +417,29 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
 
 static void hv_enter_secondary(void *entry, u64 regs[4])
 {
+    u64 host_daif = mrs(DAIF);
+    if (hv_psci_enabled) {
+        /* hv_enter_guest copies DAIF into SPSR. Host code may have unmasked
+         * debug/SError exceptions; PSCI requires D, A, I and F all masked. */
+        sysop("msr daifset, 15");
+        hv_psci_reset_cpu_state();
+        /* smp_call4 acknowledges before running this callback. Let CPU_ON
+         * finish its locked work before the secondary can take guest traps.
+         * A CPU waiting here must not count as running in hv_rendezvous(). */
+        spin_lock(&bhl);
+        /* Initialize the state normally refreshed on a slow exception exit.
+         * Startup must not depend on taking a timer FIQ before its first insn. */
+        hv_sync_guest_time();
+        hv_update_fiq();
+        hv_arm_tick(true);
+        spin_unlock(&bhl);
+        __atomic_or_fetch(&hv_cpus_in_guest, BIT(smp_id()), __ATOMIC_ACQUIRE);
+    }
+    hv_secondary_trace[smp_id()].cpu_stage = 3;
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
+    msr(DAIF, host_daif);
 
+    hv_pmu_cpu_exit();
     spin_lock(&bhl);
 
     printf("HV: Exiting from CPU %d\n", smp_id());
@@ -399,6 +452,9 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
 
 void hv_start_secondary(int cpu, void *entry, u64 regs[4])
 {
+    volatile struct hv_secondary_trace *trace = &hv_secondary_trace[cpu];
+    trace->entry = (u64)entry;
+    trace->parent_stage = 1;
     printf("HV: Initializing secondary %d\n", cpu);
     iodev_console_flush();
 
@@ -411,12 +467,20 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
     smp_wait(cpu);
     iodev_console_flush();
 
+    printf("HV: Secondary %d initial SCTLR=%lx VBAR=%lx TCR=%lx\n", cpu,
+           trace->sctlr, trace->vbar, trace->tcr);
+
     printf("HV: Entering guest secondary %d at %p\n", cpu, entry);
     hv_started_cpus[cpu] = true;
-    __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
+    if (!hv_psci_enabled)
+        __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
 
+    trace->parent_stage = 2;
     iodev_console_flush();
+    trace->parent_stage = 3;
     smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)regs, 0, 0);
+    trace->parent_stage = 4;
+    printf("HV: Secondary %d mailbox acknowledged\n", cpu);
 }
 
 bool hv_cpu_should_exit(int cpu)
@@ -565,6 +629,7 @@ void hv_maybe_exit(void)
 void hv_tick(struct exc_info *ctx)
 {
     hv_wdt_pet();
+    hv_vfb_poll();
     iodev_handle_events(uartproxy_iodev);
     if (iodev_can_read(uartproxy_iodev)) {
         printf("HV: User interrupt\n");

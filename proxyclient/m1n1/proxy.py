@@ -676,6 +676,7 @@ class M1N1Proxy(Reloadable):
     P_HV_MAP_UART16550 = 0xc17
     P_HV_GET_MPIDR = 0xc18
     P_HV_MAP_VNVME = 0xc19
+    P_HV_MAP_VFB = 0xc1a
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -694,6 +695,8 @@ class M1N1Proxy(Reloadable):
     P_NVME_SHUTDOWN = 0xf01
     P_NVME_READ = 0xf02
     P_NVME_FLUSH = 0xf03
+    P_NVME_SET_WRITE_WINDOW = 0xf04
+    P_NVME_RW = 0xf05
 
     P_MCC_GET_CARVEOUTS = 0x1000
 
@@ -1169,8 +1172,8 @@ class M1N1Proxy(Reloadable):
     def hv_sptm_set_mode(self, mode):
         return self.request(self.P_HV_SPTM_SET_MODE, SPTM_MODE(mode))
 
-    def hv_set_psci(self, enabled):
-        return self.request(self.P_HV_SET_PSCI, int(bool(enabled)))
+    def hv_set_psci(self, enabled, *, pause_on_reset=False):
+        return self.request(self.P_HV_SET_PSCI, int(bool(enabled)) | (int(bool(pause_on_reset)) << 1))
 
     def hv_vgic_init(self, gicd, gicr, trap_id=False):
         return self.request(self.P_HV_VGIC_INIT, gicd, gicr, int(bool(trap_id)))
@@ -1190,6 +1193,10 @@ class M1N1Proxy(Reloadable):
     def hv_map_vnvme(self, config):
         """Map a partition-backed PCI NVMe controller (pointer to hv_vnvme_conf)."""
         return self.request(self.P_HV_MAP_VNVME, config)
+
+    def hv_map_vfb(self, config):
+        """Map a BGRX8888 framebuffer converted to the boot panel (hv_vfb_conf)."""
+        return self.request(self.P_HV_MAP_VFB, config, signed=True)
 
     def hv_sprr_set_pool(self, base, size):
         return self.request(self.P_HV_SPRR_SET_POOL, base, size)
@@ -1226,6 +1233,10 @@ class M1N1Proxy(Reloadable):
         return self.request(self.P_NVME_READ, nsid, lba, bfr)
     def nvme_flush(self, nsid):
         return self.request(self.P_NVME_FLUSH, nsid)
+    def nvme_set_write_window(self, base, count):
+        return self.request(self.P_NVME_SET_WRITE_WINDOW, base, count)
+    def nvme_rw(self, write, lba, nblocks, prp1, prp2=0):
+        return self.request(self.P_NVME_RW, int(bool(write)), lba, nblocks, prp1, prp2, signed=True)
 
     def mcc_get_carveouts(self):
         return self.request(self.P_MCC_GET_CARVEOUTS)

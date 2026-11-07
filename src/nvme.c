@@ -129,6 +129,7 @@ static enum {
 } nvme_type;
 
 static bool nvme_initialized = false;
+static bool nvme_failed = false;
 static u8 nvme_die;
 
 static asc_dev_t *nvme_asc = NULL;
@@ -184,10 +185,12 @@ static void free_queue(struct nvme_queue *q)
     free(q->cqes);
 }
 
-static void nvme_poll_syslog(void)
+static bool nvme_poll_syslog(void)
 {
     struct rtkit_message msg;
-    rtkit_recv(nvme_rtkit, &msg);
+    if (rtkit_recv(nvme_rtkit, &msg) < 0)
+        nvme_failed = true;
+    return !nvme_failed;
 }
 
 static bool nvme_ctrl_disable(void)
@@ -196,7 +199,8 @@ static bool nvme_ctrl_disable(void)
 
     clear32(nvme_base + NVME_CC, NVME_CC_EN);
     while (read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY && !timeout_expired(timeout))
-        nvme_poll_syslog();
+        if (!nvme_poll_syslog())
+            return false;
 
     return !(read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY);
 }
@@ -207,7 +211,8 @@ static bool nvme_ctrl_enable(void)
 
     mask32(nvme_base + NVME_CC, NVME_CC_SHN, NVME_CC_EN);
     while (!(read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY) && !timeout_expired(timeout))
-        nvme_poll_syslog();
+        if (!nvme_poll_syslog())
+            return false;
 
     return read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY;
 }
@@ -219,7 +224,8 @@ static bool nvme_ctrl_shutdown(void)
     mask32(nvme_base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
     while (FIELD_GET(NVME_CSTS_SHST, read32(nvme_base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
            !timeout_expired(timeout))
-        nvme_poll_syslog();
+        if (!nvme_poll_syslog())
+            return false;
 
     return FIELD_GET(NVME_CSTS_SHST, read32(nvme_base + NVME_CSTS)) == NVME_CSTS_SHST_DONE;
 }
@@ -243,6 +249,8 @@ static bool nvme_exec_command(struct nvme_queue *q, struct nvme_command *cmd, u6
 static bool nvme_exec_command_status(struct nvme_queue *q, struct nvme_command *cmd, u64 *result,
                                      int *status_out)
 {
+    if (nvme_failed)
+        return false;
     bool found = false;
     u64 timeout;
     u8 tag = 0;
@@ -268,17 +276,20 @@ static bool nvme_exec_command_status(struct nvme_queue *q, struct nvme_command *
     /* make sure ANS2 can see the command and tcb before triggering it */
     dma_wmb();
 
-    nvme_poll_syslog();
+    if (!nvme_poll_syslog())
+        return false;
     if (q->adminq)
         write32(nvme_base + NVME_DB_LINEAR_ASQ, tag);
     else
         write32(nvme_base + NVME_DB_LINEAR_IOSQ, tag);
-    nvme_poll_syslog();
+    if (!nvme_poll_syslog())
+        return false;
 
     timeout = timeout_calculate(NVME_TIMEOUT);
     struct nvme_completion cqe;
     while (!timeout_expired(timeout)) {
-        nvme_poll_syslog();
+        if (!nvme_poll_syslog())
+            return false;
 
         /* we need a DMA read barrier here since the CQ will be updated using DMA */
         dma_rmb();
@@ -314,6 +325,7 @@ static bool nvme_exec_command_status(struct nvme_queue *q, struct nvme_command *
 
     if (!found) {
         printf("nvme: could not find command completion in CQ\n");
+        nvme_failed = true; // do not reuse tag 0 after a missing completion
         return false;
     }
 
@@ -325,8 +337,10 @@ bool nvme_init(void)
 {
     if (nvme_initialized) {
         printf("nvme: already initialized\n");
-        return true;
+        return !nvme_failed;
     }
+
+    nvme_failed = false;
 
     int adt_path[8];
     int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
@@ -394,8 +408,11 @@ bool nvme_init(void)
 
     /* setup controller and NVMMU for linear submission queue */
     set32(nvme_base + NVME_LINEAR_SQ_CTRL, NVME_LINEAR_SQ_CTRL_EN);
-    write32(nvme_base + NVME_MAX_PEND_CMDS_CTRL,
-            ((NVME_QUEUE_SIZE - 1) << 16) | (NVME_QUEUE_SIZE - 1));
+    /* This limit also determines the M5 firmware's I/O completion-ring size. Match the
+     * allocated ring: 0x400040 for 65 entries, while tags/TCBs remain 64 (NUM=63).
+     * 0x3f003f made firmware report 64 entries and reject the host's head=64 at wrap. */
+    u32 pending_limit = ioq.size - 1;
+    write32(nvme_base + NVME_MAX_PEND_CMDS_CTRL, (pending_limit << 16) | pending_limit);
     write32(nvme_base + NVMMU_NUM, NVME_QUEUE_SIZE - 1);
     write64_lo_hi(nvme_base + NVMMU_ASQ_BASE, (u64)adminq.tcbs);
     write64_lo_hi(nvme_base + NVMMU_IOSQ_BASE, (u64)ioq.tcbs);
@@ -448,7 +465,8 @@ bool nvme_init(void)
     }
 
     nvme_initialized = true;
-    printf("nvme: initialized at 0x%lx\n", nvme_base);
+    printf("nvme: initialized at 0x%lx (admin %u, I/O %u entries, pending 0x%x)\n", nvme_base,
+           adminq.size, ioq.size, (pending_limit << 16) | pending_limit);
     return true;
 
 out_delete_cq:
@@ -458,11 +476,16 @@ out_delete_cq:
     if (!nvme_exec_command(&adminq, &cmd, NULL))
         printf("nvme: delete cq command failed\n");
 out_disable_ctrl:
-    nvme_ctrl_shutdown();
-    nvme_ctrl_disable();
-    nvme_poll_syslog();
+    if (!nvme_failed) {
+        nvme_ctrl_shutdown();
+        nvme_ctrl_disable();
+        nvme_poll_syslog();
+    }
 out_shutdown:
-    rtkit_sleep(nvme_rtkit);
+    if (nvme_failed)
+        asc_cpu_stop(nvme_asc);
+    else
+        rtkit_sleep(nvme_rtkit);
     // Some machines call this ANS, some ANS2...
     pmgr_reset(nvme_die, "ANS");
     pmgr_reset(nvme_die, "ANS2");
@@ -531,6 +554,12 @@ void nvme_shutdown(void)
         return;
     }
 
+    if (nvme_failed) {
+        /* No more NVMe/RTKit requests to a failed IOP. Reset ANS before freeing DMA memory. */
+        printf("nvme: failed controller; resetting without queued shutdown commands\n");
+        goto failed;
+    }
+
     struct nvme_command cmd;
 
     memset(&cmd, 0, sizeof(cmd));
@@ -538,19 +567,31 @@ void nvme_shutdown(void)
     cmd.cdw10 = 1; // sq id
     if (!nvme_exec_command(&adminq, &cmd, NULL))
         printf("nvme: delete sq command failed\n");
+    if (nvme_failed)
+        goto failed;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADMIN_CMD_DELETE_CQ;
     cmd.cdw10 = 1; // cq id
     if (!nvme_exec_command(&adminq, &cmd, NULL))
         printf("nvme: delete cq command failed\n");
+    if (nvme_failed)
+        goto failed;
 
-    if (!nvme_ctrl_shutdown())
+    if (!nvme_ctrl_shutdown()) {
         printf("nvme: timeout while waiting for controller shutdown\n");
-    if (!nvme_ctrl_disable())
+        goto failed;
+    }
+    if (!nvme_ctrl_disable()) {
         printf("nvme: timeout while waiting for CSTS.RDY to clear\n");
+        goto failed;
+    }
 
     rtkit_sleep(nvme_rtkit);
+    goto reset;
+failed:
+    asc_cpu_stop(nvme_asc);
+reset:
     // Some machines call this ANS, some ANS2...
     pmgr_reset(nvme_die, "ANS");
     pmgr_reset(nvme_die, "ANS2");

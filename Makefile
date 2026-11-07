@@ -149,9 +149,11 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 	hv_asm.o \
 	hv_exc.o \
 	hv_psci.o \
+	hv_pmu.o \
 	hv_vgic.o \
 	hv_vuart16550.o \
 	hv_vnvme.o \
+	hv_vfb.o \
 	hv_sprr.o \
 	hv_virtio.o \
 	hv_vm.o \
