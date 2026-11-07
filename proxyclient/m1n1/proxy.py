@@ -675,6 +675,7 @@ class M1N1Proxy(Reloadable):
     P_HV_VGIC_INJECT = 0xc16
     P_HV_MAP_UART16550 = 0xc17
     P_HV_GET_MPIDR = 0xc18
+    P_HV_MAP_VNVME = 0xc19
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1185,6 +1186,10 @@ class M1N1Proxy(Reloadable):
 
     def hv_get_mpidr(self, cpu):
         return self.request(self.P_HV_GET_MPIDR, cpu)
+
+    def hv_map_vnvme(self, config):
+        """Map a partition-backed PCI NVMe controller (pointer to hv_vnvme_conf)."""
+        return self.request(self.P_HV_MAP_VNVME, config)
 
     def hv_sprr_set_pool(self, base, size):
         return self.request(self.P_HV_SPRR_SET_POOL, base, size)

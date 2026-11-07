@@ -11,4 +11,7 @@ void nvme_shutdown(void);
 bool nvme_flush(u32 nsid);
 bool nvme_read(u32 nsid, u64 lba, void *buffer);
 
+int nvme_rw(u32 nsid, bool write, u64 lba, u32 nblocks, u64 prp1, u64 prp2);
+bool nvme_is_initialized(void);
+
 #endif
