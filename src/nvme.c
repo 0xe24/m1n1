@@ -114,6 +114,7 @@ struct nvme_queue {
 
     u8 cq_head;
     u8 cq_phase;
+    u8 size; // ring entries
 
     bool adminq;
 };
@@ -138,25 +139,33 @@ static u64 nvme_base;
 
 static struct nvme_queue adminq, ioq;
 
-static bool alloc_queue(struct nvme_queue *q)
+/*
+ * M5 (T8142): the ANS firmware runs the I/O queues with 65 entries (crashlog "I/O CQ size: 65"
+ * even for QSIZE 0x3f; macOS 27 creates them with QSIZE 0x40 and wraps at 65). With a 64-entry
+ * ring it asserts "CQ (Host I/O) DB error" at the first wrap. Tags/TCBs stay at 64.
+ */
+#define NVME_IOQ_SIZE_T8142 (NVME_QUEUE_SIZE + 1)
+
+static bool alloc_queue(struct nvme_queue *q, u8 size)
 {
     memset(q, 0, sizeof(*q));
+    q->size = size;
 
     q->tcbs = memalign(SZ_16K, NVME_QUEUE_SIZE * sizeof(*q->tcbs));
     if (!q->tcbs)
         return false;
 
-    q->cmds = memalign(SZ_16K, NVME_QUEUE_SIZE * sizeof(*q->cmds));
+    q->cmds = memalign(SZ_16K, size * sizeof(*q->cmds));
     if (!q->cmds)
         goto free_tcbs;
 
-    q->cqes = memalign(SZ_16K, NVME_QUEUE_SIZE * sizeof(*q->cqes));
+    q->cqes = memalign(SZ_16K, size * sizeof(*q->cqes));
     if (!q->cqes)
         goto free_cmds;
 
     memset(q->tcbs, 0, NVME_QUEUE_SIZE * sizeof(*q->tcbs));
-    memset(q->cmds, 0, NVME_QUEUE_SIZE * sizeof(*q->cmds));
-    memset(q->cqes, 0, NVME_QUEUE_SIZE * sizeof(*q->cqes));
+    memset(q->cmds, 0, size * sizeof(*q->cmds));
+    memset(q->cqes, 0, size * sizeof(*q->cqes));
     q->cq_head = 0;
     q->cq_phase = 1;
     return true;
@@ -215,7 +224,24 @@ static bool nvme_ctrl_shutdown(void)
     return FIELD_GET(NVME_CSTS_SHST, read32(nvme_base + NVME_CSTS)) == NVME_CSTS_SHST_DONE;
 }
 
+static bool nvme_exec_command_status(struct nvme_queue *q, struct nvme_command *cmd, u64 *result,
+                                     int *status_out);
+
 static bool nvme_exec_command(struct nvme_queue *q, struct nvme_command *cmd, u64 *result)
+{
+    int status;
+    if (!nvme_exec_command_status(q, cmd, result, &status))
+        return false;
+    if (status) {
+        printf("nvme: command failed with status %d\n", status);
+        return false;
+    }
+    return true;
+}
+
+/* Returns false if the command did not complete; *status_out = NVMe status (SCT/SC) */
+static bool nvme_exec_command_status(struct nvme_queue *q, struct nvme_command *cmd, u64 *result,
+                                     int *status_out)
 {
     bool found = false;
     u64 timeout;
@@ -274,7 +300,7 @@ static bool nvme_exec_command(struct nvme_queue *q, struct nvme_command *cmd, u6
 
         /* increment head and switch phase once the end of the queue has been reached */
         q->cq_head += 1;
-        if (q->cq_head == NVME_QUEUE_SIZE) {
+        if (q->cq_head == q->size) {
             q->cq_head = 0;
             q->cq_phase ^= 1;
         }
@@ -291,12 +317,7 @@ static bool nvme_exec_command(struct nvme_queue *q, struct nvme_command *cmd, u6
         return false;
     }
 
-    cqe.status >>= 1;
-    if (cqe.status) {
-        printf("nvme: command failed with status %d\n", cqe.status);
-        return false;
-    }
-
+    *status_out = cqe.status >> 1;
     return true;
 }
 
@@ -339,11 +360,11 @@ bool nvme_init(void)
     }
     printf("nvme: ANS is on die %d\n", nvme_die);
 
-    if (!alloc_queue(&adminq)) {
+    if (!alloc_queue(&adminq, NVME_QUEUE_SIZE)) {
         printf("nvme: Error allocating admin queue\n");
         return NULL;
     }
-    if (!alloc_queue(&ioq)) {
+    if (!alloc_queue(&ioq, chip_id == T8142 ? NVME_IOQ_SIZE_T8142 : NVME_QUEUE_SIZE)) {
         printf("nvme: Error allocating admin queue\n");
         goto out_adminq;
     }
@@ -399,7 +420,7 @@ bool nvme_init(void)
     cmd.opcode = NVME_ADMIN_CMD_CREATE_CQ;
     cmd.prp1 = (u64)ioq.cqes;
     cmd.cdw10 = 1; // cq id
-    cmd.cdw10 |= (NVME_QUEUE_SIZE - 1) << 16;
+    cmd.cdw10 |= (ioq.size - 1) << 16;
     cmd.cdw11 = NVME_QUEUE_CONTIGUOUS;
     if (!nvme_exec_command(&adminq, &cmd, NULL)) {
         printf("nvme: create cq command failed\n");
@@ -410,7 +431,7 @@ bool nvme_init(void)
     cmd.opcode = NVME_ADMIN_CMD_CREATE_SQ;
     cmd.prp1 = (u64)ioq.cmds;
     cmd.cdw10 = 1; // sq id
-    cmd.cdw10 |= (NVME_QUEUE_SIZE - 1) << 16;
+    cmd.cdw10 |= (ioq.size - 1) << 16;
     cmd.cdw11 = NVME_QUEUE_CONTIGUOUS;
     cmd.cdw11 |= 1 << 16; // cq id for this sq
     if (!nvme_exec_command(&adminq, &cmd, NULL)) {
@@ -578,4 +599,36 @@ bool nvme_read(u32 nsid, u64 lba, void *buffer)
     cmd.cdw12 = 0; // #blocks, 0-based -> 1 block a 4096 bytes
 
     return nvme_exec_command(&ioq, &cmd, NULL);
+}
+
+/*
+ * Multi-block read/write with caller-provided PRPs (PRP2 may point to a PRP list), e.g. for the
+ * hypervisor's virtual NVMe controller passing guest buffers straight through (identity IPA=PA).
+ * nblocks is 1-based. Returns the NVMe status (0 = success), or -1 if the command did not complete.
+ */
+int nvme_rw(u32 nsid, bool write, u64 lba, u32 nblocks, u64 prp1, u64 prp2)
+{
+    struct nvme_command cmd;
+
+    if (!nvme_initialized || !nblocks || nblocks > 0x10000 || (prp1 & 3))
+        return -1;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = write ? NVME_CMD_WRITE : NVME_CMD_READ;
+    cmd.nsid = nsid;
+    cmd.prp1 = prp1;
+    cmd.prp2 = prp2;
+    cmd.cdw10 = lba;
+    cmd.cdw11 = lba >> 32;
+    cmd.cdw12 = nblocks - 1;
+
+    int status = 0;
+    if (!nvme_exec_command_status(&ioq, &cmd, NULL, &status))
+        return -1;
+    return status;
+}
+
+bool nvme_is_initialized(void)
+{
+    return nvme_initialized;
 }

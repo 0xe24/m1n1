@@ -314,6 +314,7 @@ bool hv_psci_handle(struct exc_info *ctx)
             break;
         case PSCI_SYSTEM_RESET:
             printf("PSCI: SYSTEM_RESET from CPU %d\n", smp_id());
+            hv_vnvme_shutdown();
             iodev_console_flush();
             reboot();
         case PSCI_SYSTEM_OFF:
