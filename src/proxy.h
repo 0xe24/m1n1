@@ -180,6 +180,12 @@ typedef enum {
     P_NVME_SET_WRITE_WINDOW,
     P_NVME_RW,
 
+    P_MTP_INIT = 0xf10, // (fw, fw_size) -> 0 / -1
+    P_MTP_POLL,         // (report_buf) -> 1 if a struct mtp_report_out was copied, else 0
+    P_MTP_IFACE,        // (index, info_buf) -> 0 / -1
+    P_MTP_STATS,        // (stats_buf)
+    P_MTP_SHUTDOWN,
+
     P_MCC_GET_CARVEOUTS = 0x1000,
 
     P_DISPLAY_INIT = 0x1100,
