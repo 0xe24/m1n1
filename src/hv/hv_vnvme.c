@@ -416,7 +416,8 @@ static u16 io_command(const struct sqe *cmd)
     if (cmd->opc != 0 && cmd->opc != 1 && cmd->opc != 2)
         return SC_INVALID_OPCODE | DNR;
     bool write = cmd->opc == 1;
-    if (write && !(vn.conf.flags & VNVME_ALLOW_WRITE))
+    bool discard = write && !(vn.conf.flags & VNVME_ALLOW_WRITE);
+    if (discard && !(vn.conf.flags & VNVME_DISCARD_WRITE))
         return SC_WRITE_PROTECT | DNR;
     if (vn.failed)
         return SC_DATA_XFER | DNR;
@@ -436,6 +437,8 @@ static u16 io_command(const struct sqe *cmd)
     struct prps prps;
     if (!get_prps(cmd, count * PAGE, &prps))
         return SC_DATA_XFER | DNR;
+    if (discard)
+        return 0;
     if (write)
         copy_prps(&prps, false);
     u64 prp2 = count == 1 ? 0 : count == 2 ? (u64)vn.buffer + PAGE : (u64)vn.prplist;
@@ -718,7 +721,7 @@ static bool ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
 int hv_map_vnvme(const struct hv_vnvme_conf *conf)
 {
     if (vn.active || !hv_vgic_enabled || !nvme_is_initialized() ||
-        (conf->flags & ~VNVME_ALLOW_WRITE) || conf->intid < 32 || conf->intid > 1019 ||
+        (conf->flags & ~(VNVME_ALLOW_WRITE | VNVME_DISCARD_WRITE)) || conf->intid < 32 || conf->intid > 1019 ||
         !conf->lba_count || conf->lba_base > ~0UL - conf->lba_count || !conf->ram_size ||
         conf->ram_base > ~0UL - conf->ram_size || ((conf->ram_base | conf->ram_size) & 0x3fff) ||
         (conf->ecam & (ECAM_SIZE - 1)) || conf->ecam > 0x100000000UL - ECAM_SIZE ||
@@ -753,7 +756,9 @@ int hv_map_vnvme(const struct hv_vnvme_conf *conf)
     vn.active = true;
     printf("vNVMe: ECAM 0x%lx, MMIO 0x%lx, SPI %u, ANS LBA %lu + %lu (%s)\n", conf->ecam,
            conf->mmio_base, conf->intid, conf->lba_base, conf->lba_count,
-           conf->flags & VNVME_ALLOW_WRITE ? "writable" : "read only");
+           conf->flags & VNVME_ALLOW_WRITE    ? "writable"
+           : conf->flags & VNVME_DISCARD_WRITE ? "writes discarded"
+                                               : "read only");
     return 0;
 fail:
     free(vn.buffer);

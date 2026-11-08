@@ -66,4 +66,6 @@ void *iodev_get_opaque(iodev_id_t id);
 
 void iodev_reset_rp(iodev_id_t id);
 
+void iodev_force_unlock(s64 *owners);
+
 #endif

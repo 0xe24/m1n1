@@ -425,17 +425,23 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
         /* hv_enter_guest copies DAIF into SPSR. Host code may have unmasked
          * debug/SError exceptions; PSCI requires D, A, I and F all masked. */
         sysop("msr daifset, 15");
+        hv_secondary_trace[smp_id()].cpu_stage = 10;
         hv_psci_reset_cpu_state();
+        hv_secondary_trace[smp_id()].cpu_stage = 11;
         /* smp_call4 acknowledges before running this callback. Let CPU_ON
          * finish its locked work before the secondary can take guest traps.
          * A CPU waiting here must not count as running in hv_rendezvous(). */
         spin_lock(&bhl);
+        hv_secondary_trace[smp_id()].cpu_stage = 12;
         /* Initialize the state normally refreshed on a slow exception exit.
          * Startup must not depend on taking a timer FIQ before its first insn. */
         hv_sync_guest_time();
+        hv_secondary_trace[smp_id()].cpu_stage = 13;
         hv_update_fiq();
+        hv_secondary_trace[smp_id()].cpu_stage = 14;
         hv_arm_tick(true);
         spin_unlock(&bhl);
+        hv_secondary_trace[smp_id()].cpu_stage = 15;
         __atomic_or_fetch(&hv_cpus_in_guest, BIT(smp_id()), __ATOMIC_ACQUIRE);
     }
     hv_secondary_trace[smp_id()].cpu_stage = 3;

@@ -17,4 +17,6 @@ void usb_iodev_vuart_setup(iodev_id_t iodev);
 
 int usb_enable_debugusb(void);
 
+void usb_iodev_postmortem(u32 *snap);
+
 #endif
