@@ -40,6 +40,11 @@
 #define MSG_SYSLOG_LOG            5
 #define MSG_SYSLOG_LOG_INDEX      GENMASK(7, 0)
 
+/* OSLog buffer request (newer firmware, e.g. M5 MTP): type 1, size in bytes, IOVA in pages */
+#define MSG_OSLOG_TYPE           GENMASK(63, 56)
+#define MSG_OSLOG_BUFFER_REQUEST 1
+#define MSG_OSLOG_SIZE           GENMASK(55, 36)
+#define MSG_OSLOG_IOVA           GENMASK(35, 0)
 #define MSG_OSLOG_INIT 0x10
 #define MSG_OSLOG_ACK  0x30
 
@@ -97,6 +102,7 @@ struct rtkit_dev {
     struct rtkit_buffer syslog_bfr;
     struct rtkit_buffer crashlog_bfr;
     struct rtkit_buffer ioreport_bfr;
+    struct rtkit_buffer oslog_bfr;
 
     u32 syslog_cnt, syslog_size;
 
@@ -178,6 +184,7 @@ void rtkit_free(rtkit_dev_t *rtk)
     rtkit_free_buffer(rtk, &rtk->syslog_bfr);
     rtkit_free_buffer(rtk, &rtk->crashlog_bfr);
     rtkit_free_buffer(rtk, &rtk->ioreport_bfr);
+    rtkit_free_buffer(rtk, &rtk->oslog_bfr);
     free(rtk->name);
     free(rtk);
 }
@@ -461,7 +468,24 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                 }
                 break;
             case RTKIT_EP_OSLOG:
-                rtkit_printf("unknown oslog message %lx\n", msg->msg);
+                if (FIELD_GET(MSG_OSLOG_TYPE, msg->msg) == MSG_OSLOG_BUFFER_REQUEST &&
+                    !FIELD_GET(MSG_OSLOG_IOVA, msg->msg)) {
+                    /* Firmware that asks for an OSLog buffer waits for it (M5 MTP stalls). */
+                    size_t sz = FIELD_GET(MSG_OSLOG_SIZE, msg->msg);
+                    if (!rtk->oslog_bfr.bfr && !rtkit_alloc_buffer(rtk, &rtk->oslog_bfr, sz)) {
+                        rtkit_printf("unable to allocate oslog buffer\n");
+                        ok = false;
+                        break;
+                    }
+                    struct rtkit_message reply = {
+                        RTKIT_EP_OSLOG,
+                        FIELD_PREP(MSG_OSLOG_TYPE, MSG_OSLOG_BUFFER_REQUEST) |
+                            FIELD_PREP(MSG_OSLOG_SIZE, sz) |
+                            FIELD_PREP(MSG_OSLOG_IOVA, rtk->oslog_bfr.dva >> 12)};
+                    ok = rtkit_send(rtk, &reply);
+                } else {
+                    rtkit_printf("unknown oslog message %lx\n", msg->msg);
+                }
                 break;
             default:
                 rtkit_printf("message to unknown system endpoint 0x%02x: %lx\n", msg->ep, msg->msg);
