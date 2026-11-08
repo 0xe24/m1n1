@@ -24,6 +24,7 @@
 #include "string.h"
 #include "utils.h"
 #include "hv.h"
+#include "hv_vpower.h"
 
 #define REG_MAGIC   0x00
 #define REG_VERSION 0x04
@@ -73,6 +74,13 @@ static struct {
     u32 ndev;
     struct mtp_iface_info info;
 } vh;
+
+/* consumer-control collection appended to the keyboard descriptor (see kbd_report) */
+static const u8 kbd_extra_desc[] = {
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x60, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+    0x95, 0x08, 0x09, 0xb6, 0x09, 0xcd, 0x09, 0xb5, 0x09, 0xe2, 0x09, 0xea, 0x09, 0xe9,
+    0x09, 0x70, 0x09, 0x6f, 0x81, 0x02, 0xc0,
+};
 
 static bool range_in(u64 addr, u64 len, u64 base, u64 size)
 {
@@ -150,7 +158,9 @@ static u32 read_reg(int d, u32 off)
         case REG_DROPPED:
             return v->dropped;
         case REG_DESCLEN:
-            return mtp_get_iface(v->mtp_iface, &vh.info) ? 0 : vh.info.desc_len;
+            if (mtp_get_iface(v->mtp_iface, &vh.info))
+                return 0;
+            return vh.info.desc_len + (v->kind == 1 ? sizeof(kbd_extra_desc) : 0);
         case REG_BUF_LO:
             return v->buf;
         case REG_BUF_HI:
@@ -205,7 +215,12 @@ static void write_reg(int d, u32 off, u32 val)
         case REG_COPY:
             if (val == 1 && !mtp_get_iface(v->mtp_iface, &vh.info) &&
                 guest_mem(v->buf, MTP_MAX_DESC))
+            {
                 memcpy((void *)v->buf, vh.info.desc, vh.info.desc_len);
+                if (v->kind == 1 && vh.info.desc_len + sizeof(kbd_extra_desc) <= MTP_MAX_DESC)
+                    memcpy((void *)(v->buf + vh.info.desc_len), kbd_extra_desc,
+                           sizeof(kbd_extra_desc));
+            }
             break;
     }
     update_irq(d);
@@ -363,6 +378,73 @@ static void tp_frame(int d, const struct mtp_report_out *r)
     } while (dx || dy);
 }
 
+/*
+ * Keyboard layer for the M5 Air top row (Linux does this in hid-apple). Report 1 is
+ * [1, mods, 0, 6 keys, flags], flags bit 1 = Fn. With Fn the F-keys are plain F1..F12. Without:
+ *   F1/F2 brightness -/+ (consumer), Option+F1/F2 keyboard backlight -/+ (HV, not forwarded),
+ *   F3 Win+Tab, F4 Win+S, F5 Win+H, F6 (sleep) dropped, F7..F9 prev/play/next, F10..F12 mute/vol.
+ * Consumer usages go out as report 0x60, appended to the keyboard's HID descriptor (KBD_EXTRA).
+ */
+/* consumer bit per F7..F12, F1, F2 (order of kbd_extra_desc) */
+enum { C_PREV = 1, C_PLAY = 2, C_NEXT = 4, C_MUTE = 8, C_VOLDN = 16, C_VOLUP = 32, C_BRDN = 64,
+       C_BRUP = 128 };
+static bool kbd_down[256];
+static u8 kbd_consumer;
+
+static void kbd_report(int d, struct mtp_report_out *r)
+{
+    if (r->len < 10 || r->data[0] != 1) {
+        push(d, r);
+        return;
+    }
+    bool fn = r->data[9] & 2, alt = r->data[1] & 0x44;
+    bool now[256] = {false};
+    for (int i = 3; i < 9; i++)
+        now[r->data[i]] = true;
+    u8 consumer = 0, add_mods = 0, add_key = 0;
+    if (!fn) {
+        if (alt && now[0x3a] && !kbd_down[0x3a])
+            hv_kbdbl_step(-1);
+        if (alt && now[0x3b] && !kbd_down[0x3b])
+            hv_kbdbl_step(1);
+        if (!alt && now[0x3a])
+            consumer |= C_BRDN;
+        if (!alt && now[0x3b])
+            consumer |= C_BRUP;
+        if (now[0x3c])
+            add_mods = 0x08, add_key = 0x2b; /* Win+Tab */
+        if (now[0x3d])
+            add_mods = 0x08, add_key = 0x16; /* Win+S */
+        if (now[0x3e])
+            add_mods = 0x08, add_key = 0x0b; /* Win+H */
+        static const u8 media[6] = {C_PREV, C_PLAY, C_NEXT, C_MUTE, C_VOLDN, C_VOLUP};
+        for (int k = 0; k < 6; k++)
+            if (now[0x40 + k])
+                consumer |= media[k];
+        /* remove the top-row keys from the keyboard report */
+        for (int i = 3; i < 9; i++)
+            if (r->data[i] >= 0x3a && r->data[i] <= 0x45)
+                r->data[i] = 0;
+        if (add_key) {
+            r->data[1] |= add_mods;
+            for (int i = 3; i < 9; i++)
+                if (!r->data[i]) {
+                    r->data[i] = add_key;
+                    break;
+                }
+        }
+    }
+    memcpy(kbd_down, now, sizeof(now));
+    push(d, r);
+    if (consumer != kbd_consumer) {
+        kbd_consumer = consumer;
+        struct mtp_report_out c = {.iface = r->iface, .len = 2};
+        c.data[0] = 0x60;
+        c.data[1] = consumer;
+        push(d, &c);
+    }
+}
+
 void hv_vhid_poll(void)
 {
     if (!vh.active)
@@ -375,7 +457,7 @@ void hv_vhid_poll(void)
                 if (vh.dev[d].kind == 2)
                     tp_frame(d, &r);
                 else
-                    push(d, &r);
+                    kbd_report(d, &r);
             }
     for (u32 d = 0; d < vh.ndev; d++)
         update_irq(d);
