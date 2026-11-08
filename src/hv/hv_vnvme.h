@@ -18,4 +18,5 @@ struct hv_vnvme_conf {
 int hv_map_vnvme(const struct hv_vnvme_conf *conf);
 /* Caller holds the HV big lock or has paused the guest. Idempotent, before normal reboot. */
 void hv_vnvme_shutdown(void);
+void hv_vnvme_poll(void);
 #endif

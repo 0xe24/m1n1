@@ -415,9 +415,19 @@ void hv_vgic_flush(void)
         if (!irq)
             continue;
         u32 state = FIELD_GET(ICH_LR_STATE, lr);
+        bool was_active = irq->active;
         irq->active = state & LR_STATE_ACT;
-        irq->pending = irq->sw_source ? irq->sw_level && !irq->active :
-                                       (state & LR_STATE_PEND) || irq->pend_req;
+        /*
+         * A software level line that the guest just deactivated while it is still high is
+         * re-pended from the next HV tick (hv_vgic_retrigger), not on this exit: Windows'
+         * stornvme ISR leaves INTx asserted for its DPC, and an immediate re-delivery took the
+         * interrupt again before the DPC could run (livelock, then DPC watchdog 0x133).
+         */
+        if (irq->sw_source)
+            irq->pending = irq->sw_level && !irq->active &&
+                           !(was_active && !(state & LR_STATE_PEND) && !irq->pend_req);
+        else
+            irq->pending = (state & LR_STATE_PEND) || irq->pend_req;
         irq->pend_req = false;
         vgic_update(cpu, intid, irq);
     }
@@ -1052,6 +1062,21 @@ int hv_vgic_inject(u32 cpu, u32 intid)
 
 /* INTx and other emulated level sources. Re-sample after guest EOI; retract a pending LR on
  * deassertion. Unlike inject(), repeated assertions must not create extra pending edges. */
+/* HV tick: re-pend software level lines that are still high and idle (see the fold above). */
+void hv_vgic_retrigger(u32 intid)
+{
+    if (!hv_vgic_enabled || intid < FIRST_SPI || intid > LAST_SPI)
+        return;
+    spin_lock(&vgic_lock);
+    struct virq *irq = &vgic_spi[intid];
+    if (irq->sw_source && irq->sw_level && !irq->pending && !irq->active) {
+        irq->pending = true;
+        vgic_update(0, intid, irq);
+        kick(irq->target);
+    }
+    spin_unlock(&vgic_lock);
+}
+
 int hv_vgic_set_irq(u32 intid, bool level)
 {
     if (!hv_vgic_enabled || intid < FIRST_SPI || intid > LAST_SPI)

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "hv.h"
+#include "hv_vnvme.h"
 #include "hv_pmu.h"
 #include "hv_vfb.h"
 #include "adt.h"
@@ -626,9 +627,16 @@ void hv_maybe_exit(void)
     }
 }
 
+/* SoC watchdog (e.g. WDT1) fed from the HV tick: a long healthy guest run is not reset, but a
+ * wedged HV (no tick) still is. 0 = off. */
+u64 hv_soc_wdt_cur;
+
 void hv_tick(struct exc_info *ctx)
 {
     hv_wdt_pet();
+    if (hv_soc_wdt_cur)
+        write32(hv_soc_wdt_cur, 0);
+    hv_vnvme_poll();
     hv_vfb_poll();
     iodev_handle_events(uartproxy_iodev);
     if (iodev_can_read(uartproxy_iodev)) {
