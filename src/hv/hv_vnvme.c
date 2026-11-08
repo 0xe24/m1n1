@@ -76,7 +76,22 @@ static struct {
     u16 aer_cid[4], aer_head[4];
     u8 *buffer;
     u64 *prplist;
+    /* statistics (counter ticks): read from a paused HV via the raw ELF symbol `vn` */
+    u64 st_cmds, st_backend, st_max_cmd, st_max_trap, st_tick_cmds;
+    u32 poll_next;
+    u64 st_sqdb, st_cqdb, st_cqdb_ignored, st_sqdb_empty;
 } vn;
+
+/* Commands run synchronously, so bound the time any one trap/tick spends on them: Storport
+ * writes doorbells from DPCs, and a doorbell that drained a long queue (or waited behind other
+ * CPUs doing so) exceeded Windows' 20 s single-DPC watchdog (0x133/0) during Setup. The rest of a
+ * queue is processed from later doorbells and from the HV tick (hv_vnvme_poll). */
+#define DOORBELL_BUDGET_US 500
+#define TICK_BUDGET_US     300
+static u64 vn_deadline(u32 us)
+{
+    return mrs(CNTPCT_EL0) + mrs(CNTFRQ_EL0) / 1000000 * us;
+}
 
 static bool range_in(u64 addr, u64 len, u64 base, u64 size)
 {
@@ -217,7 +232,10 @@ static u16 identify(const struct sqe *cmd)
             vn.buffer[512] = 0x66; /* SQES: 64 */
             vn.buffer[513] = 0x44; /* CQES: 16 */
             put32(516, 1);         /* NN */
-            /* VWC=0; writable completion is durable (backend flush). */
+            /* VWC=1: writes complete without a backend flush; the guest's NVMe Flush is passed
+             * to ANS. A flush per write made each trapped doorbell slow enough that Storport's
+             * submission DPC exceeded Windows' DPC watchdog (0x133/0) during Setup. */
+            vn.buffer[525] = 1;
             put16(2048, 250); /* power state 0 maximum: 2.50 W */
             break;
         case 0:
@@ -421,7 +439,12 @@ static u16 io_command(const struct sqe *cmd)
     if (write)
         copy_prps(&prps, false);
     u64 prp2 = count == 1 ? 0 : count == 2 ? (u64)vn.buffer + PAGE : (u64)vn.prplist;
+    u64 t0 = mrs(CNTPCT_EL0);
     int status = nvme_rw(1, write, vn.conf.lba_base + lba, count, (u64)vn.buffer, prp2);
+    u64 dt = mrs(CNTPCT_EL0) - t0;
+    vn.st_cmds++;
+    vn.st_backend += dt;
+    vn.st_max_cmd = max(vn.st_max_cmd, dt);
     if (status < 0) {
         /* A lost backend completion must not be retried with the same ANS tag. */
         vn.failed = true;
@@ -430,25 +453,22 @@ static u16 io_command(const struct sqe *cmd)
     }
     if (status)
         return status;
-    if (write) {
-        if (!nvme_flush(1)) {
-            vn.failed = true;
-            vn.csts |= CSTS_CFS;
-            return SC_DATA_XFER | DNR;
-        }
-    } else {
+    if (!write) {
         copy_prps(&prps, true);
     }
     return 0;
 }
-static void process_sq(u32 qid)
+static void process_sq(u32 qid, u64 deadline)
 {
     struct queue *sq = &vn.sq[qid];
     if (!sq->valid || !(vn.csts & CSTS_RDY) || (vn.csts & (CSTS_CFS | 0xc)) ||
         !(vn.pci_cmd & PCI_BM))
         return;
     struct queue *cq = &vn.cq[sq->cqid];
-    while (sq->head != sq->tail && cq->used < cq->size) {
+    bool first = true;
+    while (sq->head != sq->tail && cq->used < cq->size &&
+           (first || mrs(CNTPCT_EL0) < deadline)) {
+        first = false;
         struct sqe cmd;
         u64 addr = sq->base + sq->head * sizeof(cmd);
         if (!guest_mem(addr, sizeof(cmd))) {
@@ -524,19 +544,28 @@ static bool mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
         if (!q->valid || *val >= q->size)
             return true;
         if (!(db & 1)) {
+            vn.st_sqdb++;
+            if (q->tail == *val)
+                vn.st_sqdb_empty++;
             q->tail = *val;
-            process_sq(qid);
+            u64 t0 = mrs(CNTPCT_EL0);
+            process_sq(qid, vn_deadline(DOORBELL_BUDGET_US));
+            vn.st_max_trap = max(vn.st_max_trap, mrs(CNTPCT_EL0) - t0);
         } else {
+            vn.st_cqdb++;
             u32 consumed = (*val + q->size - q->head) % q->size;
             if (!consumed && q->used == q->size)
                 consumed = q->size; /* full traversal of completely full CQ */
-            if (consumed > q->used)
+            if (consumed > q->used) {
+                vn.st_cqdb_ignored++;
                 return true;
+            }
             q->head = *val;
             q->used -= consumed;
+            u64 deadline = vn_deadline(DOORBELL_BUDGET_US);
             for (u32 i = 0; i <= MAX_QID; i++)
                 if (vn.sq[i].valid && vn.sq[i].cqid == qid)
-                    process_sq(i);
+                    process_sq(i, deadline);
             update_irq();
         }
         return true;
@@ -745,4 +774,28 @@ void hv_vnvme_shutdown(void)
     free(vn.prplist);
     vn.buffer = NULL;
     vn.prplist = NULL;
+}
+
+/* HV tick (boot CPU, under the HV lock): continue queues left over by budgeted doorbells. */
+void hv_vnvme_poll(void)
+{
+    if (!vn.active)
+        return;
+    if (vn.irq)
+        hv_vgic_retrigger(vn.conf.intid);
+    u64 deadline = vn_deadline(TICK_BUDGET_US);
+    bool did = false;
+    for (u32 i = 0; i <= MAX_QID; i++) {
+        if (did && mrs(CNTPCT_EL0) >= deadline)
+            break;
+        u32 qid = (vn.poll_next + i) % (MAX_QID + 1);
+        struct queue *sq = &vn.sq[qid];
+        if (sq->valid && sq->head != sq->tail) {
+            did = true;
+            u64 before = vn.st_cmds;
+            process_sq(qid, deadline);
+            vn.st_tick_cmds += vn.st_cmds - before;
+            vn.poll_next = qid + 1;
+        }
+    }
 }
