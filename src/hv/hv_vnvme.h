@@ -3,6 +3,8 @@
 #define HV_VNVME_H
 #include "types.h"
 #define VNVME_ALLOW_WRITE BIT(0)
+/* Test mode without ALLOW_WRITE: writes are validated and completed but never reach ANS */
+#define VNVME_DISCARD_WRITE BIT(1)
 /* Host-only configuration. IPAs must identify guest RAM; LBAs are 4096-byte ANS blocks. */
 struct hv_vnvme_conf {
     u64 ecam;      /* one PCI bus, 1 MiB */

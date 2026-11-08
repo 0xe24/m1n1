@@ -24,6 +24,43 @@
 #define MAX_ENDPOINTS   16
 #define CDC_BUFFER_SIZE SZ_1M
 
+/*
+ * One controller, one event buffer, shared by both CDC pipes (the proxy and the secondary
+ * vUART), whose iodevs have separate locks. Concurrent event handling from two CPUs processes
+ * events twice and lets two consumers drain a TX ring (stranded or replayed proxy data under
+ * an SMP HV guest). All controller/ring state is touched under this lock (recursive per CPU).
+ * Blocking loops drop it between polls so one pipe cannot starve the other.
+ */
+static DECLARE_SPINLOCK(dwc3_lock);
+
+/* Diagnostics (HV watchdog post-mortem): ring of recent controller activity, and a freeze flag
+ * that parks every CPU still polling the controller before it is torn down and re-initialized. */
+struct dwc3_log_ent {
+    u64 t;
+    u32 tag, a, b, cpu;
+};
+#define DWC3_LOG_N 1024
+volatile struct dwc3_log_ent usb_dwc3_log[DWC3_LOG_N];
+volatile u32 usb_dwc3_log_idx;
+volatile int usb_dwc3_frozen; /* 1 + the only CPU allowed to use the controller; 0 = off */
+static int dwc3_evt_depth;
+
+static void dlog(char tag, u32 a, u32 b)
+{
+    u32 i = __atomic_fetch_add(&usb_dwc3_log_idx, 1, __ATOMIC_RELAXED) % DWC3_LOG_N;
+    usb_dwc3_log[i].t = mrs(CNTPCT_EL0);
+    usb_dwc3_log[i].tag = tag;
+    usb_dwc3_log[i].a = a;
+    usb_dwc3_log[i].b = b;
+    usb_dwc3_log[i].cpu = mrs(TPIDR_EL2);
+}
+
+static inline void dwc3_park_if_frozen(void)
+{
+    while (usb_dwc3_frozen && usb_dwc3_frozen != (int)mrs(TPIDR_EL2) + 1)
+        sysop("yield");
+}
+
 #define usb_debug_printf(fmt, ...) debug_printf("usb-dwc3@%lx: " fmt, dev->regs, ##__VA_ARGS__)
 
 #define STRING_DESCRIPTOR_LANGUAGES    0
@@ -397,11 +434,14 @@ static int usb_dwc3_ep_command(dwc3_dev_t *dev, u8 ep, u32 command, u32 par0, u3
     write32(dev->regs + DWC3_DEPCMD(ep), command | DWC3_DEPCMD_CMDACT);
 
     if (poll32(dev->regs + DWC3_DEPCMD(ep), DWC3_DEPCMD_CMDACT, 0, 1000)) {
+        dlog('c', ep | (command << 8), 0xffffffff);
         usb_debug_printf("timeout while waiting for DWC3_DEPCMD_CMDACT to clear.\n");
         return -1;
     }
 
-    return DWC3_DEPCMD_STATUS(read32(dev->regs + DWC3_DEPCMD(ep)));
+    u32 status = DWC3_DEPCMD_STATUS(read32(dev->regs + DWC3_DEPCMD(ep)));
+    dlog('C', ep | (command << 8), status);
+    return status;
 }
 
 static int usb_dwc3_ep_configure(dwc3_dev_t *dev, u8 ep, u8 type, u32 max_packet_len)
@@ -524,6 +564,7 @@ static int usb_dwc3_ep0_start_data_recv_phase(dwc3_dev_t *dev)
 
 static void usb_dwc3_ep_set_stall(dwc3_dev_t *dev, u8 ep, u8 stall)
 {
+    dlog('T', ep, stall);
     if (stall)
         usb_dwc3_ep_command(dev, ep, DWC3_DEPCMD_SETSTALL, 0, 0, 0);
     else
@@ -947,6 +988,7 @@ static void usb_dwc3_cdc_start_bulk_in_xfer(dwc3_dev_t *dev, u8 endpoint_number)
 
     if (!len && !dev->endpoints[endpoint_number].zlp_pending)
         return;
+    dlog('I', endpoint_number, len);
 
     trb_iova = usb_dwc3_init_trb(dev, endpoint_number, &trb);
     trb->ctrl |= DWC3_TRBCTL_NORMAL;
@@ -954,7 +996,7 @@ static void usb_dwc3_cdc_start_bulk_in_xfer(dwc3_dev_t *dev, u8 endpoint_number)
 
     usb_dwc3_ep_start_transfer(dev, endpoint_number, trb_iova);
     dev->endpoints[endpoint_number].xfer_in_progress = true;
-    dev->endpoints[endpoint_number].zlp_pending = (len % 512) == 0;
+    dev->endpoints[endpoint_number].zlp_pending = len && (len % 512) == 0; // a ZLP ends it
 }
 
 static void usb_dwc3_cdc_handle_bulk_out_xfer_done(dwc3_dev_t *dev,
@@ -982,7 +1024,13 @@ static void usb_dwc3_handle_event_ep(dwc3_dev_t *dev, const struct dwc3_event_de
                 return;
             case USB_LEP_CDC_BULK_IN: // [[fallthrough]]
             case USB_LEP_CDC_BULK_IN_2:
-                return;
+                /*
+                 * Send what was queued while this transfer was in flight (and a pending ZLP).
+                 * Otherwise it waits for an XFERNOTREADY, which is ignored while a transfer is
+                 * in progress and may never come again: a writer that then only waits for a
+                 * reply (an HV CPU entering the proxy) stalls forever with its message queued.
+                 */
+                return usb_dwc3_cdc_start_bulk_in_xfer(dev, event.endpoint_number);
             case USB_LEP_CDC_BULK_OUT: // [[fallthrough]]
             case USB_LEP_CDC_BULK_OUT_2:
                 return usb_dwc3_cdc_handle_bulk_out_xfer_done(dev, event);
@@ -1067,6 +1115,7 @@ static void usb_dwc3_handle_event_dev(dwc3_dev_t *dev, const struct dwc3_event_d
 
 static void usb_dwc3_handle_event(dwc3_dev_t *dev, const union dwc3_event event)
 {
+    dlog('E', event.raw, dev->evt_buffer_offset);
     if (!event.type.is_devspec)
         usb_dwc3_handle_event_ep(dev, event.depevt);
     else if (event.type.type == DWC3_EVENT_TYPE_DEV)
@@ -1075,14 +1124,25 @@ static void usb_dwc3_handle_event(dwc3_dev_t *dev, const union dwc3_event event)
         usb_debug_printf("unknown event %08x\n", event.raw);
 }
 
+static void _usb_dwc3_handle_events(dwc3_dev_t *dev);
 void usb_dwc3_handle_events(dwc3_dev_t *dev)
 {
     if (!dev)
         return;
+    dwc3_park_if_frozen();
+    spin_lock(&dwc3_lock);
+    _usb_dwc3_handle_events(dev);
+    spin_unlock(&dwc3_lock);
+}
 
+static void _usb_dwc3_handle_events(dwc3_dev_t *dev)
+{
     u32 n_events = read32(dev->regs + DWC3_GEVNTCOUNT(0)) / sizeof(union dwc3_event);
     if (n_events == 0)
         return;
+    if (++dwc3_evt_depth > 1)
+        dlog('N', dwc3_evt_depth, n_events);
+    dlog('H', n_events, dev->evt_buffer_offset);
 
     dma_rmb();
 
@@ -1095,6 +1155,7 @@ void usb_dwc3_handle_events(dwc3_dev_t *dev)
     }
 
     write32(dev->regs + DWC3_GEVNTCOUNT(0), sizeof(union dwc3_event) * n_events);
+    dwc3_evt_depth--;
 }
 
 dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
@@ -1266,7 +1327,7 @@ error:
     return NULL;
 }
 
-void usb_dwc3_shutdown(dwc3_dev_t *dev)
+static void _usb_dwc3_shutdown(dwc3_dev_t *dev)
 {
     for (int i = 0; i < CDC_ACM_PIPE_MAX; i++)
         dev->pipe[i].ready = false;
@@ -1314,8 +1375,16 @@ void usb_dwc3_shutdown(dwc3_dev_t *dev)
     free(dev);
 }
 
+void usb_dwc3_shutdown(dwc3_dev_t *dev)
+{
+    spin_lock(&dwc3_lock);
+    _usb_dwc3_shutdown(dev);
+    spin_unlock(&dwc3_lock);
+}
+
 u8 usb_dwc3_getbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
 {
+    dwc3_park_if_frozen();
     ringbuffer_t *host2device = dev->pipe[pipe].host2device;
     if (!host2device)
         return 0;
@@ -1323,14 +1392,22 @@ u8 usb_dwc3_getbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
     u8 ep = dev->pipe[pipe].ep_out;
 
     u8 c;
-    while (ringbuffer_read(&c, 1, host2device) < 1) {
-        usb_dwc3_handle_events(dev);
-        usb_dwc3_cdc_start_bulk_out_xfer(dev, ep);
+    while (1) {
+        dwc3_park_if_frozen();
+        spin_lock(&dwc3_lock);
+        size_t got = ringbuffer_read(&c, 1, host2device);
+        if (got < 1) {
+            usb_dwc3_handle_events(dev);
+            usb_dwc3_cdc_start_bulk_out_xfer(dev, ep);
+        }
+        spin_unlock(&dwc3_lock);
+        if (got >= 1)
+            break;
     }
     return c;
 }
 
-void usb_dwc3_putbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, u8 byte)
+static void _usb_dwc3_putbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, u8 byte)
 {
     ringbuffer_t *device2host = dev->pipe[pipe].device2host;
     if (!device2host)
@@ -1344,7 +1421,15 @@ void usb_dwc3_putbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, u8 byte)
     }
 }
 
-size_t usb_dwc3_queue(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
+void usb_dwc3_putbyte(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, u8 byte)
+{
+    dwc3_park_if_frozen();
+    spin_lock(&dwc3_lock);
+    _usb_dwc3_putbyte(dev, pipe, byte);
+    spin_unlock(&dwc3_lock);
+}
+
+static size_t _usb_dwc3_queue(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
 {
     const u8 *p = buf;
     size_t wrote, sent = 0;
@@ -1372,7 +1457,16 @@ size_t usb_dwc3_queue(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, 
     return sent;
 }
 
-size_t usb_dwc3_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
+size_t usb_dwc3_queue(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
+{
+    dwc3_park_if_frozen();
+    spin_lock(&dwc3_lock);
+    size_t ret = _usb_dwc3_queue(dev, pipe, buf, count);
+    spin_unlock(&dwc3_lock);
+    return ret;
+}
+
+static size_t _usb_dwc3_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
 {
     if (!dev)
         return -1;
@@ -1385,8 +1479,18 @@ size_t usb_dwc3_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, 
     return ret;
 }
 
+size_t usb_dwc3_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, const void *buf, size_t count)
+{
+    dwc3_park_if_frozen();
+    spin_lock(&dwc3_lock);
+    size_t ret = _usb_dwc3_write(dev, pipe, buf, count);
+    spin_unlock(&dwc3_lock);
+    return ret;
+}
+
 size_t usb_dwc3_read(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, void *buf, size_t count)
 {
+    dwc3_park_if_frozen();
     u8 *p = buf;
     size_t read, recvd = 0;
 
@@ -1400,12 +1504,15 @@ size_t usb_dwc3_read(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, void *buf, size_t 
     u8 ep = dev->pipe[pipe].ep_out;
 
     while (count) {
+        dwc3_park_if_frozen();
+        spin_lock(&dwc3_lock);
         read = ringbuffer_read(p, count, host2device);
         count -= read;
         p += read;
         recvd += read;
         usb_dwc3_handle_events(dev);
         usb_dwc3_cdc_start_bulk_out_xfer(dev, ep);
+        spin_unlock(&dwc3_lock);
     }
 
     return recvd;
@@ -1413,6 +1520,7 @@ size_t usb_dwc3_read(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe, void *buf, size_t 
 
 ssize_t usb_dwc3_can_read(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
 {
+    dwc3_park_if_frozen();
     if (!dev || !dev->pipe[pipe].ready)
         return 0;
 
@@ -1425,6 +1533,7 @@ ssize_t usb_dwc3_can_read(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
 
 bool usb_dwc3_can_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
 {
+    dwc3_park_if_frozen();
     (void)pipe;
     if (!dev)
         return false;
@@ -1434,6 +1543,7 @@ bool usb_dwc3_can_write(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
 
 void usb_dwc3_flush(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
 {
+    dwc3_park_if_frozen();
     if (!dev || !dev->pipe[pipe].ready)
         return;
 
@@ -1444,6 +1554,40 @@ void usb_dwc3_flush(dwc3_dev_t *dev, cdc_acm_pipe_id_t pipe)
     u8 ep = dev->pipe[pipe].ep_in;
 
     while (ringbuffer_get_used(device2host) != 0 || dev->endpoints[ep].xfer_in_progress) {
+        dwc3_park_if_frozen();
+        spin_lock(&dwc3_lock);
         usb_dwc3_handle_events(dev);
+        /* A completion now restarts the next chunk itself; also cover a missed restart. */
+        usb_dwc3_cdc_start_bulk_in_xfer(dev, ep);
+        spin_unlock(&dwc3_lock);
+    }
+}
+
+/* HV watchdog bark only: release the controller lock a wedged CPU may hold; returns the owner */
+s64 usb_dwc3_force_unlock(void)
+{
+    s64 owner = dwc3_lock.lock;
+    dwc3_lock.lock = -1;
+    dwc3_lock.count = 0;
+    sysop("dmb sy");
+    return owner;
+}
+
+/* HV watchdog bark: controller/driver state for the post-mortem (out[0..47]) */
+void usb_dwc3_snapshot(dwc3_dev_t *dev, u32 *out)
+{
+    out[0] = read32(dev->regs + DWC3_GEVNTCOUNT(0));
+    out[1] = read32(dev->regs + DWC3_DSTS);
+    out[2] = dev->evt_buffer_offset;
+    out[3] = dwc3_evt_depth;
+    for (int ep = 0; ep < 16 && ep < MAX_ENDPOINTS; ep++) {
+        out[4 + 2 * ep] = read32(dev->regs + DWC3_DEPCMD(ep));
+        out[5 + 2 * ep] = dev->endpoints[ep].xfer_in_progress | (dev->endpoints[ep].zlp_pending << 1);
+    }
+    for (int p = 0; p < CDC_ACM_PIPE_MAX && p < 2; p++) {
+        out[36 + 4 * p] = dev->pipe[p].ready;
+        out[37 + 4 * p] = dev->pipe[p].host2device ? ringbuffer_get_used(dev->pipe[p].host2device) : 0xffffffff;
+        out[38 + 4 * p] = dev->pipe[p].device2host ? ringbuffer_get_used(dev->pipe[p].device2host) : 0xffffffff;
+        out[39 + 4 * p] = dev->pipe[p].ep_in | (dev->pipe[p].ep_out << 8);
     }
 }
