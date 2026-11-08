@@ -337,3 +337,24 @@ void iodev_reset_rp(iodev_id_t id)
     if (id < IODEV_MAX)
         con_rp[id] = 0;
 }
+
+/*
+ * HV watchdog bark only: another CPU may be wedged while holding the console or an iodev lock.
+ * Record the owners (console first, then each iodev, -2 = absent) and release them so the
+ * barking CPU can reach the proxy.
+ */
+void iodev_force_unlock(s64 *owners)
+{
+    owners[0] = console_lock.lock;
+    console_lock.lock = -1;
+    console_lock.count = 0;
+    for (int id = 0; id < IODEV_NUM; id++) {
+        owners[1 + id] = iodevs[id] ? iodevs[id]->lock.lock : -2;
+        if (iodevs[id]) {
+            iodevs[id]->lock.lock = -1;
+            iodevs[id]->lock.count = 0;
+        }
+    }
+    in_iodev = 0;
+    sysop("dmb sy");
+}

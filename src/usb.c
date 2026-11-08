@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "usb.h"
+#include "smp.h"
 #include "adt.h"
 #include "dart.h"
 #include "i2c.h"
@@ -417,4 +418,35 @@ int usb_enable_debugusb(void)
     iodev_reset_rp(IODEV_DOCKCHANNEL_UART);
 
     return 0;
+}
+
+/*
+ * HV watchdog post-mortem: park every other CPU still polling USB, snapshot each controller
+ * (48 words per iodev slot), then tear the USB iodevs down and bring them up again so a host
+ * can re-attach to a proxy on the calling CPU. The parked CPUs never touch USB again.
+ */
+extern struct iodev *iodevs[];
+/* bisect aid: 0 full, 1 no re-init, 2 stop after shutdown, 3 stop after init */
+volatile u32 usb_pm_mode;
+void usb_iodev_postmortem(u32 *snap)
+{
+    usb_dwc3_frozen = smp_id() + 1;
+    sysop("dsb sy");
+    udelay(20000);
+    usb_dwc3_force_unlock();
+    for (int i = first_usb_iodev; i < USB_IODEV_COUNT; i++) {
+        struct iodev *d = iodevs[IODEV_USB0 + i];
+        if (d && d->opaque)
+            usb_dwc3_snapshot(d->opaque, &snap[48 * i]);
+    }
+    if (usb_pm_mode == 1)
+        return;
+    usb_iodev_shutdown();
+    if (usb_pm_mode == 2)
+        while (1)
+            sysop("yield");
+    usb_iodev_init();
+    if (usb_pm_mode == 3)
+        while (1)
+            sysop("yield");
 }

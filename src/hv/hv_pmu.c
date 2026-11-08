@@ -115,6 +115,9 @@ u64 hv_pmu_guest_dfr0(u64 value)
     return value | (1UL << 8) | (2UL << 12); /* PMUv3, three public breakpoints */
 }
 
+static u64 dbg_shadow[MAX_CPUS][16][4];
+static u64 dbg_osdlr[MAX_CPUS];
+
 bool hv_pmu_handle_msr(struct exc_info *ctx, u64 reg, u64 rt, bool read)
 {
     if (!enabled)
@@ -139,9 +142,38 @@ bool hv_pmu_handle_msr(struct exc_info *ctx, u64 reg, u64 rt, bool read)
             if (read && rt != 31)
                 ctx->regs[rt] = 0;
             return true; /* Private comparators are not guest debug registers. */
+        case SYSREG_ISS(sys_reg(2, 0, 1, 1, 4)): /* OSLSR_EL1: real value */
+            if (read && rt != 31)
+                ctx->regs[rt] = mrs(sys_reg(2, 0, 1, 1, 4));
+            return read;
+        case SYSREG_ISS(sys_reg(2, 0, 1, 0, 4)): /* OSLAR_EL1 (WO): OS lock is not emulated */
+            return !read;
+        case SYSREG_ISS(sys_reg(2, 0, 1, 3, 4)): /* OSDLR_EL1 */
+            if (read && rt != 31)
+                ctx->regs[rt] = dbg_osdlr[smp_id()];
+            else if (!read)
+                dbg_osdlr[smp_id()] = rt == 31 ? 0 : ctx->regs[rt] & 1;
+            return true;
         default:
-            return false;
+            break;
     }
+
+    /* DBG{B,W}{V,C}R<n>_EL1 (op0 2, op1 0, CRn 0, CRm n, op2 4..7): guest debug comparators
+     * are shadowed, never programmed into hardware (same as the host proxy's shadow regs, but
+     * without a USB round trip: each new CPU probes all 16 of them at startup). */
+    if (FIELD_GET(ESR_ISS_MSR_OP0, reg) == 2 && FIELD_GET(ESR_ISS_MSR_OP1, reg) == 0 &&
+        FIELD_GET(ESR_ISS_MSR_CRn, reg) == 0 && FIELD_GET(ESR_ISS_MSR_OP2, reg) >= 4) {
+        u64 *slot = &dbg_shadow[smp_id()][FIELD_GET(ESR_ISS_MSR_CRm, reg)]
+                               [FIELD_GET(ESR_ISS_MSR_OP2, reg) - 4];
+        if (read) {
+            if (rt != 31)
+                ctx->regs[rt] = *slot;
+        } else {
+            *slot = rt == 31 ? 0 : ctx->regs[rt];
+        }
+        return true;
+    }
+    return false;
 }
 
 bool hv_pmu_handle_debug(struct exc_info *ctx, u32 ec)
