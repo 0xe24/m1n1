@@ -681,6 +681,7 @@ class M1N1Proxy(Reloadable):
     P_HV_GET_MPIDR = 0xc19
     P_HV_MAP_VNVME = 0xc1a
     P_HV_MAP_VFB = 0xc1b
+    P_HV_WDT_KEEPALIVE = 0xc1c
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1201,6 +1202,10 @@ class M1N1Proxy(Reloadable):
     def hv_map_vnvme(self, config):
         """Map a partition-backed PCI NVMe controller (pointer to hv_vnvme_conf)."""
         return self.request(self.P_HV_MAP_VNVME, config)
+
+    def hv_wdt_keepalive(self, counter_addr):
+        """Zero this SoC watchdog counter register on every HV tick (0 = off)."""
+        return self.request(self.P_HV_WDT_KEEPALIVE, counter_addr)
 
     def hv_map_vfb(self, config):
         """Map a BGRX8888 framebuffer converted to the boot panel (hv_vfb_conf)."""

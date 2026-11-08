@@ -159,6 +159,7 @@ void hv_start(void *entry, u64 regs[4]);
 void hv_start_secondary(int cpu, void *entry, u64 regs[4]);
 void hv_exit_cpu(int cpu);
 bool hv_cpu_should_exit(int cpu);
+extern u64 hv_soc_wdt_cur;
 
 /* PSCI / WFI trap (Windows guests) */
 extern bool hv_psci_enabled;
@@ -178,6 +179,7 @@ int hv_vgic_init(u64 gicd, u64 gicr, u64 flags);
 int hv_vgic_map_irq(u32 intid, u32 die, u32 num);
 int hv_vgic_inject(u32 cpu, u32 intid);
 int hv_vgic_set_irq(u32 intid, bool level);
+void hv_vgic_retrigger(u32 intid);
 void hv_vgic_cpu_init(void);
 void hv_vgic_flush(void);
 void hv_vgic_handle_irq(void);

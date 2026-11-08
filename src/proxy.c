@@ -585,6 +585,9 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = hv_map_vnvme((const struct hv_vnvme_conf *)request->args[0]);
             break;
 
+        case P_HV_WDT_KEEPALIVE: // address of a SoC watchdog counter to zero on every HV tick
+            hv_soc_wdt_cur = request->args[0];
+            break;
         case P_HV_MAP_VFB:
             reply->retval = hv_map_vfb((const struct hv_vfb_conf *)request->args[0]);
             break;
