@@ -16,6 +16,7 @@
 #include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
+#include "hv/hv_vhid.h"
 #include "mtp.h"
 #include "nvme.h"
 
@@ -586,6 +587,9 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = hv_map_vnvme((const struct hv_vnvme_conf *)request->args[0]);
             break;
 
+        case P_HV_MAP_VHID:
+            reply->retval = hv_map_vhid((const struct hv_vhid_conf *)request->args[0]);
+            break;
         case P_HV_WDT_KEEPALIVE: // address of a SoC watchdog counter to zero on every HV tick
             hv_soc_wdt_cur = request->args[0];
             break;
