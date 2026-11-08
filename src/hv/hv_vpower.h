@@ -11,5 +11,6 @@ struct hv_vpower_conf {
 
 int hv_map_vpower(const struct hv_vpower_conf *conf);
 void hv_vpower_poll(void);
+void hv_kbdbl_step(int dir);
 
 #endif

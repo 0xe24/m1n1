@@ -12,9 +12,12 @@
  *   0x14 design mAh (B0DC)            0x18 voltage mV (B0AV)      0x1c current mA (B0AC, s16)
  *   0x20 charge % (BUIC)              0x24 cycles (B0CT)          0x28 lid closed (MSLD != 0)
  *   0x2c change sequence              0x30 ACK (write: lower the event line)
+ *   0x34 keyboard backlight 0..255 (read/write; also stepped by the HV keyboard layer)
  */
 
 #include "hv_vpower.h"
+#include "adt.h"
+#include "pmgr.h"
 #include "hv.h"
 #include "smc.h"
 #include "string.h"
@@ -48,6 +51,35 @@ static struct {
     u32 next, ticks;
     u8 fails[K_NUM]; /* a key missing on this firmware stops being polled after 3 failures */
 } vp;
+
+/* Keyboard backlight: fpwm0 (ADT arm-io/fpwm0, kbd-backlight@0), 24 MHz, 40 us period */
+#define PWM_CTRL       0x00
+#define PWM_OFF_CYCLES 0x18
+#define PWM_ON_CYCLES  0x1c
+#define PWM_PERIOD     960
+static u64 kbdbl_base;
+static u32 kbdbl_level;
+
+static void kbdbl_set(u32 level)
+{
+    if (!kbdbl_base)
+        return;
+    kbdbl_level = level > 255 ? 255 : level;
+    if (!kbdbl_level) {
+        write32(kbdbl_base + PWM_CTRL, 0);
+        return;
+    }
+    u32 on = kbdbl_level * PWM_PERIOD / 255;
+    write32(kbdbl_base + PWM_ON_CYCLES, on);
+    write32(kbdbl_base + PWM_OFF_CYCLES, PWM_PERIOD - on);
+    write32(kbdbl_base + PWM_CTRL, BIT(0) | BIT(14) | BIT(5)); /* enable, output, update */
+}
+
+void hv_kbdbl_step(int dir)
+{
+    s32 l = (s32)kbdbl_level + dir * 32;
+    kbdbl_set(l < 0 ? 0 : l);
+}
 
 static void set_irq(bool level)
 {
@@ -92,6 +124,8 @@ static bool mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
     if (write) {
         if (off == 0x30)
             set_irq(false);
+        else if (off == 0x34)
+            kbdbl_set(*val & 0xff);
         return true;
     }
     switch (off) {
@@ -113,6 +147,9 @@ static bool mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
         case 0x2c:
             *val = vp.seq;
             break;
+        case 0x34:
+            *val = kbdbl_level;
+            break;
         default:
             *val = 0;
     }
@@ -133,6 +170,15 @@ int hv_map_vpower(const struct hv_vpower_conf *conf)
     if (hv_map_hook(conf->mmio_base, mmio_hook, MMIO_SIZE) < 0)
         return -1;
     vp.active = true;
+    int path[8];
+    if (adt_path_offset_trace(adt, "/arm-io/fpwm0", path) >= 0 &&
+        !adt_get_reg(adt, path, "reg", 0, &kbdbl_base, NULL) &&
+        pmgr_adt_power_enable("/arm-io/fpwm0") >= 0) {
+        kbdbl_set(0);
+    } else {
+        kbdbl_base = 0;
+        printf("vPower: no keyboard backlight (fpwm0)\n");
+    }
     printf("vPower: MMIO 0x%lx SPI %u: AC %u, %u/%u mAh, %u mV, %d mA, %u%%, lid %s (valid 0x%x)\n",
            conf->mmio_base, conf->intid, vp.val[K_CHIS] != 0, vp.val[K_B0RM], vp.val[K_B0FC],
            vp.val[K_B0AV], (s32)vp.val[K_B0AC], vp.val[K_BUIC], vp.val[K_MSLD] ? "closed" : "open",
