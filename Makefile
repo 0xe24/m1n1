@@ -194,6 +194,7 @@ OBJECTS := \
 	mitigations.o \
 	mcc.o \
 	memory.o memory_asm.o \
+	mtp.o \
 	nvme.o \
 	payload.o \
 	pcie.o \

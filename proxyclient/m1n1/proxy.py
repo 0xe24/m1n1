@@ -703,6 +703,12 @@ class M1N1Proxy(Reloadable):
     P_NVME_SET_WRITE_WINDOW = 0xf04
     P_NVME_RW = 0xf05
 
+    P_MTP_INIT = 0xf10
+    P_MTP_POLL = 0xf11
+    P_MTP_IFACE = 0xf12
+    P_MTP_STATS = 0xf13
+    P_MTP_SHUTDOWN = 0xf14
+
     P_MCC_GET_CARVEOUTS = 0x1000
 
     P_DISPLAY_INIT = 0x1100
@@ -1252,6 +1258,17 @@ class M1N1Proxy(Reloadable):
         return self.request(self.P_NVME_SET_WRITE_WINDOW, base, count)
     def nvme_rw(self, write, lba, nblocks, prp1, prp2=0):
         return self.request(self.P_NVME_RW, int(bool(write)), lba, nblocks, prp1, prp2, signed=True)
+
+    def mtp_init(self, fw=0, fw_size=0):
+        return self.request(self.P_MTP_INIT, fw, fw_size, signed=True)
+    def mtp_poll(self, buf):
+        return self.request(self.P_MTP_POLL, buf)
+    def mtp_iface(self, index, buf):
+        return self.request(self.P_MTP_IFACE, index, buf, signed=True)
+    def mtp_stats(self, buf):
+        return self.request(self.P_MTP_STATS, buf)
+    def mtp_shutdown(self):
+        return self.request(self.P_MTP_SHUTDOWN)
 
     def mcc_get_carveouts(self):
         return self.request(self.P_MCC_GET_CARVEOUTS)

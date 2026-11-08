@@ -16,6 +16,7 @@
 #include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
+#include "mtp.h"
 #include "nvme.h"
 
 static u64 nvme_write_window_base, nvme_write_window_count;
@@ -647,6 +648,24 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             /* LBA range host-side writes may touch (count 0 = no writes) */
             nvme_write_window_base = request->args[0];
             nvme_write_window_count = request->args[1];
+            break;
+        case P_MTP_INIT:
+            if (request->args[0] && request->args[1])
+                mtp_set_firmware((void *)request->args[0], request->args[1]);
+            reply->retval = mtp_init();
+            break;
+        case P_MTP_POLL:
+            mtp_poll();
+            reply->retval = mtp_get_report((struct mtp_report_out *)request->args[0]);
+            break;
+        case P_MTP_IFACE:
+            reply->retval = mtp_get_iface(request->args[0], (struct mtp_iface_info *)request->args[1]);
+            break;
+        case P_MTP_STATS:
+            mtp_get_stats((struct mtp_stats *)request->args[0]);
+            break;
+        case P_MTP_SHUTDOWN:
+            mtp_shutdown();
             break;
         case P_NVME_RW: {
             /* args: write, lba, nblocks (1-based), prp1, prp2; nsid 1. Returns NVMe status or -1. */
