@@ -160,6 +160,7 @@ typedef enum {
     P_HV_MAP_VFB,
     P_HV_WDT_KEEPALIVE,
     P_HV_MAP_VHID,
+    P_HV_MAP_VPOWER,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,

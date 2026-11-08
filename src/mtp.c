@@ -557,7 +557,7 @@ int mtp_init(void)
     if (node < 0 || adt_get_reg(adt, path, "reg", 0, &m.dart_base, NULL))
         return -1;
 
-    m.smc = smc_init();
+    m.smc = smc_shared();
     if (!m.smc)
         printf("MTP: SMC unavailable, GPIO resets will fail\n");
 
@@ -653,8 +653,7 @@ void mtp_shutdown(void)
         iovad_shutdown(m.iovad, m.dart);
     if (m.dart)
         dart_shutdown(m.dart);
-    if (m.smc)
-        smc_shutdown(m.smc);
+    /* m.smc is the shared SMC connection: not shut down here */
     m.rtk = NULL;
     m.asc = NULL;
     m.iovad = NULL;

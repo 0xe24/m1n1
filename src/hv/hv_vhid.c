@@ -262,7 +262,7 @@ int hv_map_vhid(const struct hv_vhid_conf *conf)
 
 /*
  * Trackpad: the MTP multi-touch interface sends Apple raw frames (report 0x75, not declared in
- * its own HID descriptor): 38-byte header (finger count at 23, click at 24) + 30 bytes per finger
+ * its own HID descriptor): 38-byte header (click at 23) + 30 bytes per finger
  * (s16 abs_x at 4, abs_y at 6, touch_major at 18). Until a Precision Touchpad path exists, turn
  * them into the descriptor's standard mouse report (ID 2: buttons, dx, dy, 4 bytes padding) by
  * following the first touching finger. Format from our J813 Linux bring-up (hid-magicmouse MTP).
@@ -274,7 +274,8 @@ static struct {
     bool seen[16];
     s32 x[16], y[16]; /* last position per contact ID */
     s32 rx, ry;       /* remainder below one mouse count */
-    u8 buttons;
+    u8 buttons;       /* last reported mouse buttons */
+    u8 pressed;       /* button chosen when the pad went down (1 left, 2 right), until release */
 } tp;
 
 /* debug: last raw frame and counters (frames, frames with a touching finger, reports pushed) */
@@ -299,7 +300,7 @@ static void tp_frame(int d, const struct mtp_report_out *r)
      * contacts are normal (resting thumb/palm while another finger moves): follow whichever
      * contact moved most since the last frame, matched by contact ID (low byte of word 0). */
     u32 n = (r->len - TP_HDR) / TP_FINGER;
-    u8 buttons = r->data[24] & 1;
+    u8 buttons = r->data[23] & 1; /* Linux tp_header: report ID at 0, buttons at 23 */
     if (n) {
         memcpy(buttons ? hv_vhid_tp_press : hv_vhid_tp_slide, r->data, min((u32)r->len, (u32)MTP_MAX_REPORT));
         hv_vhid_tp_lens[buttons] = r->len;
@@ -327,6 +328,16 @@ static void tp_frame(int d, const struct mtp_report_out *r)
         tp.y[id] = y;
     }
     memcpy(tp.seen, now, sizeof(now));
+    /* Pad click: with two or more fingers on the pad it is a right click (decided at the press,
+     * kept until the release) */
+    u32 touching = 0;
+    for (u32 i = 0; i < 16; i++)
+        touching += now[i];
+    if (!buttons)
+        tp.pressed = 0;
+    else if (!tp.pressed)
+        tp.pressed = touching >= 2 ? 2 : 1;
+    buttons = tp.pressed;
     tp.rx += bdx;
     tp.ry += bdy;
     s32 dx = tp.rx / TP_DIV, dy = tp.ry / TP_DIV;
