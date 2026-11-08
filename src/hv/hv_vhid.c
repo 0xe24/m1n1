@@ -9,7 +9,7 @@
  * Registers of one device (32-bit):
  *   0x00 MAGIC 'M5HD'          0x04 VERSION (1)        0x08 NDEV (1: this device)
  *   0x0c CTRL  bit0 reports on, bit1 IRQ enable
- *   0x10 RING_LO / 0x14 RING_HI: guest PA of the ring (16 KiB aligned)
+ *   0x10 RING_LO / 0x14 RING_HI: guest PA of the ring (8-byte aligned, guest RAM)
  *   0x18 RING_N: entries (power of two, <= 1024), entry = struct vhid_entry (272 bytes)
  *   0x20 PROD (RO, next slot the HV fills)    0x24 CONS (guest: next slot it reads)
  *   0x28 DROPPED (RO)
@@ -176,7 +176,9 @@ static void write_reg(int d, u32 off, u32 val)
             v->ctrl = val & (CTRL_ON | CTRL_IRQ);
             break;
         case REG_RING_LO:
-            v->ring = (v->ring & ~0xffffffffUL) | (val & ~0x3fffU);
+            /* Guest pages are 4 KiB: never round the address (an earlier & ~0x3fff made the
+             * HV write up to 12 KiB below the guest's ring). guest_mem() checks every page. */
+            v->ring = (v->ring & ~0xffffffffUL) | (val & ~7U);
             v->prod = v->cons = 0;
             break;
         case REG_RING_HI:
