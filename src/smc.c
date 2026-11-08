@@ -41,6 +41,9 @@ struct smc_dev {
     u64 ret[SMC_NUM_IDS];
 };
 
+u32 smc_notifications;
+u32 smc_last_notification;
+
 static void smc_handle_msg(smc_dev_t *smc, u64 msg)
 {
     if (!smc->shmem)
@@ -49,7 +52,9 @@ static void smc_handle_msg(smc_dev_t *smc, u64 msg)
         u8 result = FIELD_GET(SMC_RESULT_RESULT, msg);
         u8 id = FIELD_GET(SMC_RESULT_ID, msg);
         if (result == SMC_NOTIFICATION) {
-            printf("SMC: Notification: 0x%08lx\n", FIELD_GET(SMC_RESULT_VALUE, msg));
+            /* counted, not printed: under the HV they arrive continuously (lid, power, ...) */
+            smc_notifications++;
+            smc_last_notification = FIELD_GET(SMC_RESULT_VALUE, msg);
             return;
         }
         smc->outstanding[id] = false;
@@ -178,4 +183,38 @@ int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
     msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
 
     return smc_cmd(smc, msg);
+}
+
+/* Read a key (<= 4 bytes come back in the result, longer values through the shared buffer). */
+int smc_read(smc_dev_t *smc, u32 key, void *buf, u32 size)
+{
+    if (!smc || !size || size > 0x100)
+        return -1;
+    u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_READ_KEY);
+    msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, size);
+    msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
+    u8 id = smc->msgid & 0xF;
+    int ret = smc_cmd(smc, msg);
+    if (ret)
+        return -1;
+    u64 result = smc->ret[id];
+    u32 rsize = FIELD_GET(SMC_RESULT_SIZE, result);
+    if (rsize > size)
+        rsize = size;
+    if (size <= 4) {
+        u32 v = FIELD_GET(SMC_RESULT_VALUE, result);
+        memcpy(buf, &v, rsize);
+    } else {
+        memcpy(buf, smc->shmem, rsize);
+    }
+    return rsize;
+}
+
+/* One SMC connection for all m1n1 users (booting the SMC RTKit twice does not work). */
+static smc_dev_t *smc_shared_dev;
+smc_dev_t *smc_shared(void)
+{
+    if (!smc_shared_dev)
+        smc_shared_dev = smc_init();
+    return smc_shared_dev;
 }

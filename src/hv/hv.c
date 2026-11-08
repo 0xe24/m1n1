@@ -2,6 +2,7 @@
 
 #include "hv.h"
 #include "hv_vhid.h"
+#include "hv_vpower.h"
 #include "hv_vnvme.h"
 #include "hv_pmu.h"
 #include "hv_vfb.h"
@@ -645,6 +646,7 @@ void hv_tick(struct exc_info *ctx)
         write32(hv_soc_wdt_cur, 0);
     hv_vnvme_poll();
     hv_vhid_poll();
+    hv_vpower_poll();
     hv_vfb_poll();
     iodev_handle_events(uartproxy_iodev);
     if (iodev_can_read(uartproxy_iodev)) {
