@@ -260,6 +260,98 @@ int hv_map_vhid(const struct hv_vhid_conf *conf)
     return 0;
 }
 
+/*
+ * Trackpad: the MTP multi-touch interface sends Apple raw frames (report 0x75, not declared in
+ * its own HID descriptor): 38-byte header (finger count at 23, click at 24) + 30 bytes per finger
+ * (s16 abs_x at 4, abs_y at 6, touch_major at 18). Until a Precision Touchpad path exists, turn
+ * them into the descriptor's standard mouse report (ID 2: buttons, dx, dy, 4 bytes padding) by
+ * following the first touching finger. Format from our J813 Linux bring-up (hid-magicmouse MTP).
+ */
+#define TP_HDR    38
+#define TP_FINGER 30
+#define TP_DIV    10 /* trackpad units per mouse count */
+static struct {
+    bool seen[16];
+    s32 x[16], y[16]; /* last position per contact ID */
+    s32 rx, ry;       /* remainder below one mouse count */
+    u8 buttons;
+} tp;
+
+/* debug: last raw frame and counters (frames, frames with a touching finger, reports pushed) */
+u8 hv_vhid_tp_last[MTP_MAX_REPORT];
+u8 hv_vhid_tp_slide[MTP_MAX_REPORT], hv_vhid_tp_press[MTP_MAX_REPORT]; /* fingers, button up/down */
+u32 hv_vhid_tp_lens[2];
+u32 hv_vhid_tp_stats[4];
+
+static s16 le16s(const u8 *p)
+{
+    return (s16)(p[0] | (p[1] << 8));
+}
+
+static void tp_frame(int d, const struct mtp_report_out *r)
+{
+    hv_vhid_tp_stats[0]++;
+    hv_vhid_tp_stats[3] = r->len;
+    memcpy(hv_vhid_tp_last, r->data, min((u32)r->len, (u32)MTP_MAX_REPORT));
+    if (r->len < TP_HDR || r->data[0] != 0x75)
+        return;
+    /* The header's count byte is not the number of records: use the frame length. Several
+     * contacts are normal (resting thumb/palm while another finger moves): follow whichever
+     * contact moved most since the last frame, matched by contact ID (low byte of word 0). */
+    u32 n = (r->len - TP_HDR) / TP_FINGER;
+    u8 buttons = r->data[24] & 1;
+    if (n) {
+        memcpy(buttons ? hv_vhid_tp_press : hv_vhid_tp_slide, r->data, min((u32)r->len, (u32)MTP_MAX_REPORT));
+        hv_vhid_tp_lens[buttons] = r->len;
+    }
+    bool now[16] = {false};
+    s32 best = 0, bdx = 0, bdy = 0;
+    for (u32 i = 0; i < n; i++) {
+        const u8 *c = &r->data[TP_HDR + i * TP_FINGER];
+        u32 id = c[0] & 15;
+        if (!le16s(c + 18))
+            continue; /* not touching */
+        hv_vhid_tp_stats[1]++;
+        s32 x = le16s(c + 4), y = le16s(c + 6);
+        if (tp.seen[id]) {
+            s32 ddx = x - tp.x[id], ddy = -(y - tp.y[id]); /* trackpad Y grows upwards */
+            s32 mag = (ddx < 0 ? -ddx : ddx) + (ddy < 0 ? -ddy : ddy);
+            if (mag > best) {
+                best = mag;
+                bdx = ddx;
+                bdy = ddy;
+            }
+        }
+        now[id] = true;
+        tp.x[id] = x;
+        tp.y[id] = y;
+    }
+    memcpy(tp.seen, now, sizeof(now));
+    tp.rx += bdx;
+    tp.ry += bdy;
+    s32 dx = tp.rx / TP_DIV, dy = tp.ry / TP_DIV;
+    tp.rx -= dx * TP_DIV;
+    tp.ry -= dy * TP_DIV;
+    if (!best)
+        tp.rx = tp.ry = 0;
+    if (!dx && !dy && buttons == tp.buttons)
+        return;
+    tp.buttons = buttons;
+    do { /* split large moves into s8 steps */
+        s32 sx = dx > 127 ? 127 : dx < -127 ? -127 : dx;
+        s32 sy = dy > 127 ? 127 : dy < -127 ? -127 : dy;
+        struct mtp_report_out m = {.iface = r->iface, .len = 8};
+        m.data[0] = 2;
+        m.data[1] = buttons;
+        m.data[2] = (u8)sx;
+        m.data[3] = (u8)sy;
+        push(d, &m);
+        hv_vhid_tp_stats[2]++;
+        dx -= sx;
+        dy -= sy;
+    } while (dx || dy);
+}
+
 void hv_vhid_poll(void)
 {
     if (!vh.active)
@@ -268,8 +360,12 @@ void hv_vhid_poll(void)
     struct mtp_report_out r;
     while (mtp_get_report(&r))
         for (u32 d = 0; d < vh.ndev; d++)
-            if (vh.dev[d].mtp_iface == r.iface)
-                push(d, &r);
+            if (vh.dev[d].mtp_iface == r.iface) {
+                if (vh.dev[d].kind == 2)
+                    tp_frame(d, &r);
+                else
+                    push(d, &r);
+            }
     for (u32 d = 0; d < vh.ndev; d++)
         update_irq(d);
 }
