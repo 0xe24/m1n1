@@ -17,6 +17,7 @@
 #include "mcc.h"
 #include "memory.h"
 #include "hv/hv_vhid.h"
+#include "hv/hv_vpower.h"
 #include "mtp.h"
 #include "nvme.h"
 
@@ -587,6 +588,9 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             reply->retval = hv_map_vnvme((const struct hv_vnvme_conf *)request->args[0]);
             break;
 
+        case P_HV_MAP_VPOWER:
+            reply->retval = hv_map_vpower((const struct hv_vpower_conf *)request->args[0]);
+            break;
         case P_HV_MAP_VHID:
             reply->retval = hv_map_vhid((const struct hv_vhid_conf *)request->args[0]);
             break;

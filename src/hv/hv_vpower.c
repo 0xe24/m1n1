@@ -1,0 +1,151 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Paravirtual power/lid status for Windows guests: battery, AC and lid state from the SMC
+ * (keys as used by our J813 Linux macsmc-power/macsmc-input), cached and refreshed from the HV
+ * tick (one key per tick, so register reads never wait for the SMC). The edk2 DSDT reads the
+ * registers from ACPI control methods (Control Method Battery, AC adapter, lid) and gets
+ * change notifications through a Generic Event Device on a level SPI.
+ *
+ * Registers (32-bit, read only unless noted):
+ *   0x00 MAGIC 'M5PW'   0x04 VALID (bit per key below that has been read successfully)
+ *   0x08 AC online (CHIS != 0)       0x0c remaining mAh (B0RM)   0x10 full-charge mAh (B0FC)
+ *   0x14 design mAh (B0DC)            0x18 voltage mV (B0AV)      0x1c current mA (B0AC, s16)
+ *   0x20 charge % (BUIC)              0x24 cycles (B0CT)          0x28 lid closed (MSLD != 0)
+ *   0x2c change sequence              0x30 ACK (write: lower the event line)
+ */
+
+#include "hv_vpower.h"
+#include "hv.h"
+#include "smc.h"
+#include "string.h"
+#include "utils.h"
+
+#define MMIO_SIZE 0x4000
+
+#define KEY(a, b, c, d) (((u32)(a) << 24) | ((u32)(b) << 16) | ((u32)(c) << 8) | (u32)(d))
+
+enum { K_CHIS, K_B0RM, K_B0FC, K_B0DC, K_B0AV, K_B0AC, K_BUIC, K_B0CT, K_MSLD, K_NUM };
+
+static const struct {
+    u32 key;
+    u8 size;
+} keys[K_NUM] = {
+    [K_CHIS] = {KEY('C', 'H', 'I', 'S'), 4}, [K_B0RM] = {KEY('B', '0', 'R', 'M'), 2},
+    [K_B0FC] = {KEY('B', '0', 'F', 'C'), 2}, [K_B0DC] = {KEY('B', '0', 'D', 'C'), 2},
+    [K_B0AV] = {KEY('B', '0', 'A', 'V'), 2}, [K_B0AC] = {KEY('B', '0', 'A', 'C'), 2},
+    [K_BUIC] = {KEY('B', 'U', 'I', 'C'), 1}, [K_B0CT] = {KEY('B', '0', 'C', 'T'), 2},
+    [K_MSLD] = {KEY('M', 'S', 'L', 'D'), 1},
+};
+
+static struct {
+    bool active;
+    struct hv_vpower_conf conf;
+    smc_dev_t *smc;
+    u32 val[K_NUM];
+    u32 valid;
+    u32 seq;
+    bool irq;
+    u32 next, ticks;
+    u8 fails[K_NUM]; /* a key missing on this firmware stops being polled after 3 failures */
+} vp;
+
+static void set_irq(bool level)
+{
+    if (level != vp.irq) {
+        vp.irq = level;
+        hv_vgic_set_irq(vp.conf.intid, level);
+    }
+}
+
+static void refresh_one(void)
+{
+    u32 k = vp.next;
+    vp.next = (vp.next + 1) % K_NUM;
+    if (vp.fails[k] >= 3)
+        return;
+    u32 v = 0;
+    if (smc_read(vp.smc, keys[k].key, &v, keys[k].size) != keys[k].size) {
+        vp.fails[k]++;
+        return;
+    }
+    if (k == K_B0AC)
+        v = (u32)(s32)(s16)v; /* signed current */
+    bool changed = (vp.valid & BIT(k)) && v != vp.val[k];
+    vp.val[k] = v;
+    vp.valid |= BIT(k);
+    /* AC and lid changes are events; battery values are polled by Windows (_BST) */
+    if (changed && (k == K_CHIS || k == K_MSLD)) {
+        vp.seq++;
+        set_irq(true);
+    }
+}
+
+static bool mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    u32 off = addr - vp.conf.mmio_base;
+    if (width != 2 || (off & 3)) {
+        if (!write)
+            *val = 0;
+        return true;
+    }
+    if (write) {
+        if (off == 0x30)
+            set_irq(false);
+        return true;
+    }
+    switch (off) {
+        case 0x00:
+            *val = 0x57503541; /* 'M5PW' */
+            break;
+        case 0x04:
+            *val = vp.valid;
+            break;
+        case 0x08:
+            *val = vp.val[K_CHIS] != 0;
+            break;
+        case 0x0c ... 0x24:
+            *val = vp.val[K_B0RM + (off - 0x0c) / 4];
+            break;
+        case 0x28:
+            *val = vp.val[K_MSLD] != 0;
+            break;
+        case 0x2c:
+            *val = vp.seq;
+            break;
+        default:
+            *val = 0;
+    }
+    return true;
+}
+
+int hv_map_vpower(const struct hv_vpower_conf *conf)
+{
+    if (vp.active || !conf || (conf->mmio_base & 0x3fff) || conf->intid < 32 || conf->intid > 1019)
+        return -1;
+    memset(&vp, 0, sizeof(vp));
+    vp.conf = *conf;
+    vp.smc = smc_shared();
+    if (!vp.smc)
+        return -1;
+    for (int i = 0; i < K_NUM; i++)
+        refresh_one();
+    if (hv_map_hook(conf->mmio_base, mmio_hook, MMIO_SIZE) < 0)
+        return -1;
+    vp.active = true;
+    printf("vPower: MMIO 0x%lx SPI %u: AC %u, %u/%u mAh, %u mV, %d mA, %u%%, lid %s (valid 0x%x)\n",
+           conf->mmio_base, conf->intid, vp.val[K_CHIS] != 0, vp.val[K_B0RM], vp.val[K_B0FC],
+           vp.val[K_B0AV], (s32)vp.val[K_B0AC], vp.val[K_BUIC], vp.val[K_MSLD] ? "closed" : "open",
+           vp.valid);
+    return 0;
+}
+
+void hv_vpower_poll(void)
+{
+    if (!vp.active)
+        return;
+    /* HV tick is ~1 kHz: one key every 25 ticks, the whole set ~4x per second */
+    if (++vp.ticks % 25)
+        return;
+    refresh_one();
+}

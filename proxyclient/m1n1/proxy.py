@@ -683,6 +683,7 @@ class M1N1Proxy(Reloadable):
     P_HV_MAP_VFB = 0xc1b
     P_HV_WDT_KEEPALIVE = 0xc1c
     P_HV_MAP_VHID = 0xc1d
+    P_HV_MAP_VPOWER = 0xc1e
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1260,6 +1261,8 @@ class M1N1Proxy(Reloadable):
     def nvme_rw(self, write, lba, nblocks, prp1, prp2=0):
         return self.request(self.P_NVME_RW, int(bool(write)), lba, nblocks, prp1, prp2, signed=True)
 
+    def hv_map_vpower(self, conf_addr):
+        return self.request(self.P_HV_MAP_VPOWER, conf_addr, signed=True)
     def hv_map_vhid(self, conf_addr):
         return self.request(self.P_HV_MAP_VHID, conf_addr, signed=True)
     def mtp_init(self, fw=0, fw_size=0):
