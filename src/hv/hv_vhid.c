@@ -1,0 +1,273 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Paravirtual HID devices for Windows guests: forward the internal keyboard/trackpad (MTP
+ * service, src/mtp.c) to the guest. One ACPI device per exported HID interface (Windows will not
+ * share a memory window or an interrupt between two devices): device d has its register block
+ * at mmio_base + d * 0x4000 and SPI intid + d; reports go to a ring in guest RAM.
+ * Guest driver: tools/windrv/m5hid.
+ *
+ * Registers of one device (32-bit):
+ *   0x00 MAGIC 'M5HD'          0x04 VERSION (1)        0x08 NDEV (1: this device)
+ *   0x0c CTRL  bit0 reports on, bit1 IRQ enable
+ *   0x10 RING_LO / 0x14 RING_HI: guest PA of the ring (16 KiB aligned)
+ *   0x18 RING_N: entries (power of two, <= 1024), entry = struct vhid_entry (272 bytes)
+ *   0x20 PROD (RO, next slot the HV fills)    0x24 CONS (guest: next slot it reads)
+ *   0x28 DROPPED (RO)
+ *   0x34 DESC_LEN (RO)   0x38 BUF_LO / 0x3c BUF_HI: guest PA for a descriptor copy
+ *   0x40 COPY: write 1 = copy this device's HID descriptor to BUF (<= 1024 bytes)
+ *   0x44 VID_PID (RO, vid << 16 | pid)   0x48 VERSION_NUMBER (RO)   0x4c KIND (RO: 1 kbd, 2 tp)
+ * IRQ level = CTRL.IRQ && PROD != CONS.
+ */
+
+#include "hv_vhid.h"
+#include "mtp.h"
+#include "string.h"
+#include "utils.h"
+#include "hv.h"
+
+#define REG_MAGIC   0x00
+#define REG_VERSION 0x04
+#define REG_NDEV    0x08
+#define REG_CTRL    0x0c
+#define REG_RING_LO 0x10
+#define REG_RING_HI 0x14
+#define REG_RING_N  0x18
+#define REG_PROD    0x20
+#define REG_CONS    0x24
+#define REG_DROPPED 0x28
+#define REG_DESCLEN 0x34
+#define REG_BUF_LO  0x38
+#define REG_BUF_HI  0x3c
+#define REG_COPY    0x40
+#define REG_VIDPID  0x44
+#define REG_VERNUM  0x48
+#define REG_KIND    0x4c
+#define REG_DEBUG   0x60 /* guest driver trace: written values are printed */
+
+#define CTRL_ON  BIT(0)
+#define CTRL_IRQ BIT(1)
+
+#define MMIO_SIZE 0x4000
+#define MAX_DEV   2
+
+struct vhid_entry {
+    u16 dev;
+    u16 len;
+    u32 pad;
+    u8 data[MTP_MAX_REPORT];
+    u64 timestamp;
+} PACKED;
+
+struct vdev {
+    int mtp_iface; /* MTP interface index */
+    u32 kind;
+    u32 ctrl, ring_n, prod, cons, dropped;
+    u64 ring, buf;
+    bool irq;
+};
+
+static struct {
+    bool active;
+    struct hv_vhid_conf conf;
+    struct vdev dev[MAX_DEV];
+    u32 ndev;
+    struct mtp_iface_info info;
+} vh;
+
+static bool range_in(u64 addr, u64 len, u64 base, u64 size)
+{
+    return len && addr >= base && len <= size && addr - base <= size - len;
+}
+
+/* Guest RAM only (identity mapped, not carved out or hooked) */
+static bool guest_mem(u64 addr, u64 len)
+{
+    if (!range_in(addr, len, vh.conf.ram_base, vh.conf.ram_size))
+        return false;
+    for (u64 p = addr & ~0x3fffUL; p < addr + len; p += 0x4000)
+        if (!hv_pt_is_ram(p) || (hv_pt_walk(p) & ~0x3fffUL) != p)
+            return false;
+    return true;
+}
+
+static void update_irq(int d)
+{
+    struct vdev *v = &vh.dev[d];
+    bool level = (v->ctrl & CTRL_IRQ) && v->ring && v->prod != v->cons;
+    if (level != v->irq) {
+        v->irq = level;
+        hv_vgic_set_irq(vh.conf.intid + d, level);
+    }
+}
+
+static bool ring_valid(struct vdev *v)
+{
+    return v->ring && v->ring_n && guest_mem(v->ring, (u64)v->ring_n * sizeof(struct vhid_entry));
+}
+
+static void push(int d, const struct mtp_report_out *r)
+{
+    struct vdev *v = &vh.dev[d];
+    if (!(v->ctrl & CTRL_ON) || !ring_valid(v))
+        return;
+    if (((v->prod + 1) & (v->ring_n - 1)) == (v->cons & (v->ring_n - 1))) {
+        v->dropped++;
+        return;
+    }
+    struct vhid_entry *e = (void *)(v->ring + (u64)(v->prod & (v->ring_n - 1)) * sizeof(*e));
+    e->dev = d;
+    e->len = r->len;
+    e->pad = 0;
+    memcpy(e->data, r->data, r->len);
+    e->timestamp = mrs(CNTPCT_EL0);
+    sysop("dmb ish");
+    v->prod = (v->prod + 1) & (v->ring_n - 1);
+}
+
+static u32 read_reg(int d, u32 off)
+{
+    struct vdev *v = &vh.dev[d];
+    struct mtp_stats st;
+    switch (off) {
+        case REG_MAGIC:
+            return 0x44483541; /* 'M5HD' */
+        case REG_VERSION:
+            return 1;
+        case REG_NDEV:
+            return 1;
+        case REG_CTRL:
+            return v->ctrl;
+        case REG_RING_LO:
+            return v->ring;
+        case REG_RING_HI:
+            return v->ring >> 32;
+        case REG_RING_N:
+            return v->ring_n;
+        case REG_PROD:
+            return v->prod;
+        case REG_CONS:
+            return v->cons;
+        case REG_DROPPED:
+            return v->dropped;
+        case REG_DESCLEN:
+            return mtp_get_iface(v->mtp_iface, &vh.info) ? 0 : vh.info.desc_len;
+        case REG_BUF_LO:
+            return v->buf;
+        case REG_BUF_HI:
+            return v->buf >> 32;
+        case REG_VIDPID:
+            mtp_get_stats(&st);
+            return ((u32)st.devid.vendor_id << 16) | st.devid.product_id;
+        case REG_VERNUM:
+            mtp_get_stats(&st);
+            return st.devid.version_number;
+        case REG_KIND:
+            return v->kind;
+        default:
+            return 0;
+    }
+}
+
+static void write_reg(int d, u32 off, u32 val)
+{
+    struct vdev *v = &vh.dev[d];
+    switch (off) {
+        case REG_CTRL:
+            v->ctrl = val & (CTRL_ON | CTRL_IRQ);
+            break;
+        case REG_RING_LO:
+            v->ring = (v->ring & ~0xffffffffUL) | (val & ~0x3fffU);
+            v->prod = v->cons = 0;
+            break;
+        case REG_RING_HI:
+            v->ring = (v->ring & 0xffffffffUL) | ((u64)val << 32);
+            v->prod = v->cons = 0;
+            break;
+        case REG_RING_N:
+            v->ring_n = (val && val <= 1024 && !(val & (val - 1))) ? val : 0;
+            v->prod = v->cons = 0;
+            break;
+        case REG_CONS:
+            if (v->ring_n)
+                v->cons = val & (v->ring_n - 1);
+            break;
+        case REG_BUF_LO:
+            v->buf = (v->buf & ~0xffffffffUL) | val;
+            break;
+        case REG_BUF_HI:
+            v->buf = (v->buf & 0xffffffffUL) | ((u64)val << 32);
+            break;
+        case REG_DEBUG:
+            printf("vHID%d: guest 0x%08x\n", d, val);
+            break;
+        case REG_COPY:
+            if (val == 1 && !mtp_get_iface(v->mtp_iface, &vh.info) &&
+                guest_mem(v->buf, MTP_MAX_DESC))
+                memcpy((void *)v->buf, vh.info.desc, vh.info.desc_len);
+            break;
+    }
+    update_irq(d);
+}
+
+static bool mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    u64 rel = addr - vh.conf.mmio_base;
+    u32 d = rel / MMIO_SIZE, off = rel % MMIO_SIZE;
+    if (width != 2 || (off & 3) || d >= vh.ndev) {
+        if (!write)
+            *val = 0;
+        return true;
+    }
+    if (write)
+        write_reg(d, off, *val);
+    else
+        *val = read_reg(d, off);
+    return true;
+}
+
+int hv_map_vhid(const struct hv_vhid_conf *conf)
+{
+    if (vh.active || !conf || (conf->mmio_base & 0x3fff) || conf->intid < 32 ||
+        conf->intid + MAX_DEV > 1020 || !conf->ram_size)
+        return -1;
+    memset(&vh, 0, sizeof(vh));
+    vh.conf = *conf;
+    /* Exported devices: 0 keyboard, 1 trackpad (multi-touch); ACPI matches this order */
+    static const char *const names[MAX_DEV] = {"keyboard", "multi-touch"};
+    for (int d = 0; d < MAX_DEV; d++) {
+        vh.dev[d].mtp_iface = -1;
+        for (int i = 0; i < 16; i++)
+            if (!mtp_get_iface(i, &vh.info) && !strcmp(vh.info.name, names[d]) &&
+                vh.info.desc_len) {
+                vh.dev[d].mtp_iface = i;
+                vh.dev[d].kind = d + 1;
+                break;
+            }
+    }
+    vh.ndev = MAX_DEV; /* absent interfaces read DESC_LEN 0 */
+    if (vh.dev[0].mtp_iface < 0 && vh.dev[1].mtp_iface < 0) {
+        printf("vHID: no MTP HID interfaces (run mtp_init first)\n");
+        return -1;
+    }
+    if (hv_map_hook(conf->mmio_base, mmio_hook, MMIO_SIZE * MAX_DEV) < 0)
+        return -1;
+    vh.active = true;
+    printf("vHID: MMIO 0x%lx, SPI %u.., keyboard iface %d, trackpad iface %d\n", conf->mmio_base,
+           conf->intid, vh.dev[0].mtp_iface, vh.dev[1].mtp_iface);
+    return 0;
+}
+
+void hv_vhid_poll(void)
+{
+    if (!vh.active)
+        return;
+    mtp_poll();
+    struct mtp_report_out r;
+    while (mtp_get_report(&r))
+        for (u32 d = 0; d < vh.ndev; d++)
+            if (vh.dev[d].mtp_iface == r.iface)
+                push(d, &r);
+    for (u32 d = 0; d < vh.ndev; d++)
+        update_irq(d);
+}
