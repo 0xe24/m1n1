@@ -52,6 +52,7 @@ enum IBootCmd {
     IBOOT_GET_TIMING_MODES = 4,
     IBOOT_GET_COLOR_MODES = 5,
     IBOOT_SET_MODE = 6,
+    IBOOT_SET_BRIGHTNESS = 7,
     IBOOT_SWAP_BEGIN = 15,
     IBOOT_SWAP_SET_LAYER = 16,
     IBOOT_SWAP_END = 18,
@@ -180,7 +181,58 @@ int dcp_ib_set_surface(dcp_iboot_if_t *iboot, dcp_layer_t *layer)
     dcp_layer_t *cmd = (void *)iboot->txcmd.payload;
     *cmd = *layer;
 
+    /* T8142/macOS 27 expects a 0xbc-byte request including the 16-byte
+     * header (short legacy layers log a warning; version 2 requires the tail).
+     * The common layer layout is unchanged; initialize its new tail.
+     * Source: private t8142dcp setSurfaceRequest/length-validation disassembly.
+     */
+    if (os_firmware.version == V27_0) {
+        _Static_assert(sizeof(dcp_layer_t) == 0xa4, "DCP iBoot layer ABI");
+        memset(iboot->txcmd.payload + sizeof(*layer), 0, 8);
+        return dcp_ib_cmd(iboot, IBOOT_SET_SURFACE, sizeof(*layer) + 8);
+    }
     return dcp_ib_cmd(iboot, IBOOT_SET_SURFACE, sizeof(*layer));
+}
+
+static int dcp_ib_brightness_payload(dcp_iboot_if_t *iboot, u32 nits)
+{
+    if (os_firmware.version != V27_0 || nits < 2 || nits > 500)
+        return -1;
+    /* Integer-only IEEE754 encoding; no AP floating-point state used.
+     * DCP converts this float to fixed-point nits with 16 fractional bits.
+     */
+    unsigned int exponent = 31 - __builtin_clz(nits);
+    u32 bits = ((exponent + 127) << 23) |
+               ((nits << (23 - exponent)) & 0x7fffff);
+    memcpy(iboot->txcmd.payload, &bits, sizeof(bits));
+    iboot->txcmd.op = IBOOT_SET_BRIGHTNESS;
+    iboot->txcmd.len = sizeof(struct txcmd) + sizeof(bits);
+    return 0;
+}
+
+int dcp_ib_set_brightness(dcp_iboot_if_t *iboot, u32 nits)
+{
+    if (dcp_ib_brightness_payload(iboot, nits))
+        return -1;
+    return dcp_ib_cmd(iboot, IBOOT_SET_BRIGHTNESS, sizeof(u32));
+}
+
+int dcp_ib_brightness_start(dcp_iboot_if_t *iboot, u32 nits)
+{
+    if (dcp_ib_brightness_payload(iboot, nits))
+        return -1;
+    return afk_epic_command_start(iboot->epic, iboot->channel, 0xc0, iboot->txbuf,
+                                  sizeof(struct txcmd) + sizeof(u32), 0);
+}
+
+int dcp_ib_brightness_poll(dcp_iboot_if_t *iboot, int *result)
+{
+    return afk_epic_command_poll(iboot->epic, NULL, NULL, result);
+}
+
+int dcp_ib_idle_poll(dcp_iboot_if_t *iboot)
+{
+    return afk_epic_idle_poll(iboot->epic);
 }
 
 int dcp_ib_set_power(dcp_iboot_if_t *iboot, bool power)

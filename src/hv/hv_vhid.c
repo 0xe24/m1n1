@@ -407,10 +407,18 @@ static void kbd_report(int d, struct mtp_report_out *r)
             hv_kbdbl_step(-1);
         if (alt && now[0x3b] && !kbd_down[0x3b])
             hv_kbdbl_step(1);
-        if (!alt && now[0x3a])
-            consumer |= C_BRDN;
-        if (!alt && now[0x3b])
-            consumer |= C_BRUP;
+        if (!alt && now[0x3a]) {
+            if (!hv_panel_ready())
+                consumer |= C_BRDN;
+            else if (!kbd_down[0x3a])
+                hv_panel_step(-1);
+        }
+        if (!alt && now[0x3b]) {
+            if (!hv_panel_ready())
+                consumer |= C_BRUP;
+            else if (!kbd_down[0x3b])
+                hv_panel_step(1);
+        }
         if (now[0x3c])
             add_mods = 0x08, add_key = 0x2b; /* Win+Tab */
         if (now[0x3d])
