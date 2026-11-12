@@ -7,6 +7,7 @@
 #include "asc.h"
 #include "dart.h"
 #include "iova.h"
+#include "iodev.h"
 #include "malloc.h"
 #include "sart.h"
 #include "string.h"
@@ -17,6 +18,8 @@
     do {                                                                                           \
         debug_printf("rtkit(%s): ", rtk->name);                                                    \
         debug_printf(__VA_ARGS__);                                                                 \
+        if (rtk->ep3_sizes[0])                                                                     \
+            iodev_console_flush();                                                                \
     } while (0)
 
 #define RTKIT_EP_MGMT     0
@@ -103,6 +106,8 @@ struct rtkit_dev {
     struct rtkit_buffer crashlog_bfr;
     struct rtkit_buffer ioreport_bfr;
     struct rtkit_buffer oslog_bfr;
+    struct rtkit_buffer ep3_bfr[2];
+    size_t ep3_sizes[2];
 
     u32 syslog_cnt, syslog_size;
 
@@ -181,12 +186,27 @@ out_free_rtk:
 
 void rtkit_free(rtkit_dev_t *rtk)
 {
+    rtkit_free_buffer(rtk, &rtk->ep3_bfr[0]);
+    rtkit_free_buffer(rtk, &rtk->ep3_bfr[1]);
     rtkit_free_buffer(rtk, &rtk->syslog_bfr);
     rtkit_free_buffer(rtk, &rtk->crashlog_bfr);
     rtkit_free_buffer(rtk, &rtk->ioreport_bfr);
     rtkit_free_buffer(rtk, &rtk->oslog_bfr);
     free(rtk->name);
     free(rtk);
+}
+
+bool rtkit_configure_boot(rtkit_dev_t *rtk, u64 dva_base, size_t first, size_t second)
+{
+    if (rtk->iop_power != RTKIT_POWER_OFF || !rtk->dart ||
+        (dva_base & IOVA_MASK) || !first || !second ||
+        (first & (SZ_16K - 1)) || (second & (SZ_16K - 1)) ||
+        first > SZ_1M || second > SZ_1M)
+        return false;
+    rtk->dva_base = dva_base;
+    rtk->ep3_sizes[0] = first;
+    rtk->ep3_sizes[1] = second;
+    return true;
 }
 
 bool rtkit_send(rtkit_dev_t *rtk, const struct rtkit_message *msg)
@@ -399,6 +419,32 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
 
         u32 msgtype = FIELD_GET(MGMT_TYPE, msg->msg);
         switch (msg->ep) {
+            case RTKIT_EP_DEBUG:
+                /* macOS 27 DCP: type 8 asks for layout, type 1 requests
+                 * two host buffers. Our Linux driver proves sizes and tagging.
+                 * Keep the feature opt-in so other IOPs retain their ABI.
+                 */
+                if (rtk->ep3_sizes[0] && ((msg->msg >> 48) & 0xff) == 1 &&
+                    !rtk->ep3_bfr[0].bfr) {
+                    for (int i = 0; i < 2; i++) {
+                        if (!rtkit_alloc_buffer(rtk, &rtk->ep3_bfr[i], rtk->ep3_sizes[i])) {
+                            ok = false;
+                            break;
+                        }
+                        memset(rtk->ep3_bfr[i].bfr, 0, rtk->ep3_sizes[i]);
+                        struct rtkit_message reply = {
+                            .ep = RTKIT_EP_DEBUG,
+                            .msg = ((u64)(i + 1) << 48) | rtk->ep3_bfr[i].dva,
+                        };
+                        rtkit_printf("EP3 buffer %d DVA %lx size %zx\n", i + 1,
+                                     rtk->ep3_bfr[i].dva, rtk->ep3_sizes[i]);
+                        if (!rtkit_send(rtk, &reply)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                break;
             case RTKIT_EP_MGMT:
                 switch (msgtype) {
                     case MGMT_MSG_IOP_PWR_STATE_ACK:
@@ -649,6 +695,11 @@ bool rtkit_boot(rtkit_dev_t *rtk)
     /* start all required system endpoints */
     if (has_debug && !rtkit_start_ep(rtk, RTKIT_EP_DEBUG))
         return false;
+    if (has_debug && rtk->ep3_sizes[0]) {
+        struct rtkit_message query = {.ep = RTKIT_EP_DEBUG, .msg = 0x8ULL << 48};
+        if (!rtkit_send(rtk, &query))
+            return false;
+    }
     if (has_crashlog && !rtkit_start_ep(rtk, RTKIT_EP_CRASHLOG))
         return false;
     if (has_syslog && !rtkit_start_ep(rtk, RTKIT_EP_SYSLOG))

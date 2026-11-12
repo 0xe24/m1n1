@@ -30,6 +30,10 @@ static dcp_dev_t *dcp;
 static dcp_iboot_if_t *iboot;
 static u64 fb_dva;
 static u64 fb_size;
+/* Diagnostic mappings remain pinned until reboot, including a rejected swap. */
+static u64 scanout_iova;
+static u64 scanout_dva_mask;
+static bool scanout_selected;
 bool has_dcp;
 bool display_is_external;
 bool display_is_dptx;
@@ -365,7 +369,7 @@ int display_parse_mode(const char *config, dcp_timing_mode_t *mode, struct displ
     return mode->valid;
 }
 
-static int display_swap(u64 iova, u32 stride, u32 width, u32 height)
+static int display_swap_format(u64 iova, u32 stride, u32 width, u32 height, u32 format)
 {
     int ret;
 
@@ -378,18 +382,92 @@ static int display_swap(u64 iova, u32 stride, u32 width, u32 height)
         .plane_cnt = 1,
         .width = width,
         .height = height,
-        .surface_fmt = FMT_w30r,
+        .surface_fmt = format,
         .colorspace = 2,
         .eotf = EOTF_GAMMA_SDR,
         .transform = XFRM_NONE,
     };
 
-    if ((ret = dcp_ib_set_surface(iboot, &layer)) < 0) {
+    if ((ret = dcp_ib_set_surface(iboot, &layer)) != 0) {
         printf("display: failed to set surface\n");
         return -1;
     }
 
     return 0;
+}
+
+static int display_swap(u64 iova, u32 stride, u32 width, u32 height)
+{
+    return display_swap_format(iova, stride, width, height, FMT_w30r);
+}
+
+int display_set_scanout(const struct display_scanout_conf *config)
+{
+    struct boot_video *v = &cur_boot_args.video;
+    _Static_assert(sizeof(struct display_scanout_conf) == 32, "scanout proxy ABI");
+    /* No panel power/mode changes; validate before making any DCP request. */
+    if (!config) {
+        if (!scanout_selected)
+            return 0;
+        int ret = display_swap_format(fb_dva | scanout_dva_mask, v->stride, v->width,
+                                      v->height, FMT_w30r);
+        if (!ret)
+            scanout_selected = false;
+        return ret;
+    }
+    struct display_scanout_conf c = *config;
+    if (chip_id != T8142 || os_firmware.version != V27_0 || display_is_external ||
+        (v->depth & 255) != 30 || scanout_iova ||
+        !display_scanout_valid(&c, cur_boot_args.phys_base, cur_boot_args.mem_size,
+                              (u64)_end, v->base, v->stride * v->height,
+                              v->width, v->height, v->stride))
+        return -1;
+
+    printf("display: M5 scanout control: attach to DCP iBoot service\n");
+    if (display_start_dcp() < 0)
+        return -1;
+    if (ADT_GETPROP(adt, asc_get_iop_node(dcp->asc), "asc-dram-mask", &scanout_dva_mask) < 0)
+        scanout_dva_mask = BIT(40); /* Linux-proven T8142/macOS 27 DVA tag */
+    mmu_map_framebuffer(c.source, c.bytes);
+    scanout_iova = display_map_fb(0, c.source, c.bytes);
+    if (!scanout_iova || DART_IS_ERR(scanout_iova)) {
+        scanout_iova = 0;
+        return -1;
+    }
+    printf("display: M5 BGRA %ux%u stride %u PA %lx DVA %lx\n", c.width, c.height,
+           c.stride, c.source, scanout_iova | scanout_dva_mask);
+    int ret = display_swap_format(scanout_iova | scanout_dva_mask, c.stride,
+                                  c.width, c.height, FMT_BGRA);
+    if (!ret)
+        scanout_selected = true;
+    return ret;
+}
+
+int display_set_brightness(u32 nits)
+{
+    if (chip_id != T8142 || os_firmware.version != V27_0 || nits < 2 || nits > 500 ||
+        display_is_external || display_start_dcp() != 0)
+        return -1;
+    return dcp_ib_set_brightness(iboot, nits);
+}
+
+int display_brightness_start(u32 nits)
+{
+    /* Runtime callers must attach before guest entry. No initialization in
+     * the key/MMIO/tick path; only a validated inline request is published. */
+    if (!iboot || chip_id != T8142 || display_is_external)
+        return -1;
+    return dcp_ib_brightness_start(iboot, nits);
+}
+
+int display_brightness_poll(int *result)
+{
+    return iboot ? dcp_ib_brightness_poll(iboot, result) : -1;
+}
+
+int display_idle_poll(void)
+{
+    return iboot ? dcp_ib_idle_poll(iboot) : -1;
 }
 
 int display_configure(const char *config)

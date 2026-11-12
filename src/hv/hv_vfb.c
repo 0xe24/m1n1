@@ -4,6 +4,7 @@
 #include "hv.h"
 #include "hv_vfb.h"
 #include "hv_vfb_model.h"
+#include "display.h"
 #include "memory.h"
 #include "string.h"
 #include "utils.h"
@@ -16,6 +17,7 @@ static struct {
     u64 next_update, interval, frames, changed_pixels, last_cycles, max_cycles;
     u32 next_row;
     u64 slices, frame_started, frame_cycles, last_frame_cycles, max_frame_cycles;
+    bool direct;
 } vf;
 
 static bool range_in(u64 start, u64 bytes, u64 base, u64 size)
@@ -26,12 +28,16 @@ static bool range_in(u64 start, u64 bytes, u64 base, u64 size)
 int hv_map_vfb(const struct hv_vfb_conf *config)
 {
     if (!config) {
+        if (vf.direct && display_set_scanout(NULL) != 0)
+            return -1;
         vf.active = false;
+        vf.direct = false;
         return 0;
     }
     struct hv_vfb_conf c = *config;
     struct boot_video *v = &cur_boot_args.video;
-    if ((v->depth & 255) != 30 || c.reserved || !c.width || !c.height ||
+    if (vf.active || vf.direct || (v->depth & 255) != 30 || c.reserved > HV_VFB_DIRECT ||
+        !c.width || !c.height ||
         c.width > v->width || c.height > v->height || c.width > 4096 || c.height > 4096 ||
         c.source_stride < c.width * 4 || c.source_stride > 65536 ||
         (c.source_stride & 3) || c.destination_stride != v->stride ||
@@ -47,6 +53,35 @@ int hv_map_vfb(const struct hv_vfb_conf *config)
     if (range_in(c.source, 1, v->base, v->stride * v->height) ||
         range_in(v->base, 1, c.source, c.bytes))
         return -1;
+
+    if (c.reserved == HV_VFB_DIRECT) {
+        /* Guest sees only the visible rows; the scanout allocation also
+         * contains the black notch rows before that page-aligned view.
+         */
+        u64 offset = c.destination - v->base;
+        if (c.width != v->width || c.source_stride != v->stride ||
+            offset % v->stride || (offset & (SZ_16K - 1)) ||
+            c.height != v->height - offset / v->stride || c.source < offset ||
+            !range_in(c.source - offset, v->stride * v->height,
+                      cur_boot_args.phys_base, cur_boot_args.mem_size))
+            return -1;
+        struct display_scanout_conf scanout = {
+            .source = c.source - offset,
+            .bytes = v->stride * v->height,
+            .width = v->width,
+            .height = v->height,
+            .stride = v->stride,
+        };
+        /* Establish the guest mapping before changing the panel surface. */
+        if (hv_map_hw(c.ipa, c.source, c.bytes) < 0 || display_set_scanout(&scanout) != 0)
+            return -1;
+        memset(&vf, 0, sizeof(vf));
+        vf.conf = c;
+        vf.direct = true;
+        printf("vFB: direct BGRA %ux%u IPA %lx -> DCP RAM %lx; conversion disabled\n",
+               c.width, c.height, c.ipa, c.source);
+        return 0;
+    }
 
     /* Both Windows' WC mapping and our reader use Normal-NC for this RAM.
      * Flush before changing the host attributes so old cached zeros cannot

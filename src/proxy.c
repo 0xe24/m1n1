@@ -699,10 +699,16 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             display_shutdown(request->args[0]);
             break;
         case P_DISPLAY_START_DCP:
-            display_start_dcp();
+            reply->retval = display_start_dcp();
             break;
         case P_DISPLAY_IS_EXTERNAL:
             reply->retval = display_is_external;
+            break;
+        case P_DISPLAY_SET_SCANOUT:
+            reply->retval = display_set_scanout((const void *)request->args[0]);
+            break;
+        case P_DISPLAY_SET_BRIGHTNESS:
+            reply->retval = display_set_brightness(request->args[0]);
             break;
 
         case P_DAPF_INIT_ALL:
