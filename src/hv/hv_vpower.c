@@ -13,10 +13,14 @@
  *   0x20 charge % (BUIC)              0x24 cycles (B0CT)          0x28 lid closed (MSLD != 0)
  *   0x2c change sequence              0x30 ACK (write: lower the event line)
  *   0x34 keyboard backlight 0..255 (read/write; also stepped by the HV keyboard layer)
+ *   0x38 requested panel brightness 0..100 (read/write, coalesced, serviced by HV tick)
+ *   0x3c applied panel brightness 0..100 (read only)
+ *   0x40 panel status: bit0 ready, bit1 pending, bit2 failed (latched until reboot)
  */
 
 #include "hv_vpower.h"
 #include "adt.h"
+#include "display.h"
 #include "pmgr.h"
 #include "hv.h"
 #include "smc.h"
@@ -52,6 +56,11 @@ static struct {
     u8 fails[K_NUM]; /* a key missing on this firmware stops being polled after 3 failures */
 } vp;
 
+static struct {
+    bool ready, pending, failed;
+    u32 requested, applied, inflight;
+} panel;
+
 /* Keyboard backlight: fpwm0 (ADT arm-io/fpwm0, kbd-backlight@0), 24 MHz, 40 us period */
 #define PWM_CTRL       0x00
 #define PWM_OFF_CYCLES 0x18
@@ -86,6 +95,53 @@ static void set_irq(bool level)
     if (level != vp.irq) {
         vp.irq = level;
         hv_vgic_set_irq(vp.conf.intid, level);
+    }
+}
+
+bool hv_panel_step(int dir)
+{
+    if (!panel.ready || panel.failed)
+        return false;
+    s32 level = (s32)panel.requested + dir * 5;
+    panel.requested = level < 0 ? 0 : level > 100 ? 100 : level;
+    return true;
+}
+
+bool hv_panel_ready(void)
+{
+    return panel.ready && !panel.failed;
+}
+
+static void panel_poll(void)
+{
+    if (!panel.ready || panel.failed)
+        return;
+    if (panel.pending) {
+        int result;
+        int ret = display_brightness_poll(&result);
+        if (ret == 0)
+            return;
+        panel.pending = false;
+        if (ret < 0 || result != 0) {
+            panel.failed = true;
+            printf("vPower: panel brightness failed; no retry until reboot\n");
+            return;
+        }
+        panel.applied = panel.inflight;
+        vp.seq++;
+        set_irq(true);
+        printf("vPower: panel brightness %u%% applied\n", panel.applied);
+    } else if (display_idle_poll() < 0) {
+        panel.failed = true;
+        return;
+    }
+    if (panel.applied != panel.requested) {
+        panel.inflight = panel.requested;
+        if (display_brightness_start(2 + panel.inflight * 498 / 100) != 0) {
+            panel.failed = true;
+            return;
+        }
+        panel.pending = true;
     }
 }
 
@@ -126,11 +182,13 @@ static bool mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
             set_irq(false);
         else if (off == 0x34)
             kbdbl_set(*val & 0xff);
+        else if (off == 0x38 && *val <= 100 && panel.ready && !panel.failed)
+            panel.requested = *val;
         return true;
     }
     switch (off) {
         case 0x00:
-            *val = 0x57503541; /* 'M5PW' */
+            *val = 0x5750354d; /* 'M5PW', little-endian */
             break;
         case 0x04:
             *val = vp.valid;
@@ -149,6 +207,15 @@ static bool mmio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int 
             break;
         case 0x34:
             *val = kbdbl_level;
+            break;
+        case 0x38:
+            *val = panel.requested;
+            break;
+        case 0x3c:
+            *val = panel.applied;
+            break;
+        case 0x40:
+            *val = panel.ready | (panel.pending << 1) | (panel.failed << 2);
             break;
         default:
             *val = 0;
@@ -170,6 +237,13 @@ int hv_map_vpower(const struct hv_vpower_conf *conf)
     if (hv_map_hook(conf->mmio_base, mmio_hook, MMIO_SIZE) < 0)
         return -1;
     vp.active = true;
+    memset(&panel, 0, sizeof(panel));
+    /* Establish a known nonzero baseline before starting the guest. */
+    if (display_set_brightness(201) == 0) {
+        panel.ready = true;
+        panel.requested = panel.applied = 40;
+    }
+    printf("vPower: panel brightness %s\n", panel.ready ? "ready at 40%" : "unavailable");
     int path[8];
     if (adt_path_offset_trace(adt, "/arm-io/fpwm0", path) >= 0 &&
         !adt_get_reg(adt, path, "reg", 0, &kbdbl_base, NULL) &&
@@ -190,6 +264,7 @@ void hv_vpower_poll(void)
 {
     if (!vp.active)
         return;
+    panel_poll();
     /* HV tick is ~1 kHz: one key every 25 ticks, the whole set ~4x per second */
     if (++vp.ticks % 25)
         return;

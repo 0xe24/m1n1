@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "afk.h"
+#include "afk_ring_layout.h"
+#include "afk_v2.h"
+#include "firmware.h"
+#include "iodev.h"
 #include "assert.h"
 #include "malloc.h"
 #include "string.h"
@@ -23,6 +27,9 @@ struct afk_rb {
     struct afk_rb_hdr *hdr;
     void *buf;
     size_t bufsz;
+    size_t block_size;
+    volatile u32 *rptr;
+    volatile u32 *wptr;
 };
 
 enum EPICType {
@@ -104,7 +111,13 @@ struct afk_epic_ep {
     struct rtkit_buffer rxbuf;
 
     bool started;
+    bool v2;
     u16 seq;
+    bool command_pending, command_failed;
+    u8 command_seq;
+    u16 command_channel, command_type;
+    size_t command_capacity;
+    u64 command_deadline;
 
     u32 num_channels;
 
@@ -148,16 +161,27 @@ enum RBEP_MSG {
 
 bool afk_rb_init(afk_epic_ep_t *epic, struct afk_rb *rb, u64 base, u64 size)
 {
+    if (rb->ready || !epic->buf.bfr || base > epic->buf.sz ||
+        size > epic->buf.sz - base || size < sizeof(u32))
+        return false;
     rb->hdr = epic->buf.bfr + base;
-
-    if (rb->hdr->bufsz + sizeof(*rb->hdr) != size) {
-        printf("AFK: ring buffer size mismatch\n");
+    dma_rmb();
+    if (!afk_ring_layout(epic->buf.sz, base, size, rb->hdr->bufsz, &rb->block_size)) {
+        printf("AFK: ep %x invalid ring base %lx total %lx data %x DVA %lx\n",
+               epic->ep, base, size, rb->hdr->bufsz, epic->buf.dva);
+        iodev_console_flush();
         return false;
     }
-
-    rb->buf = rb->hdr + 1;
+    rb->buf = (void *)rb->hdr + 3 * rb->block_size;
+    rb->rptr = (void *)rb->hdr + rb->block_size;
+    rb->wptr = (void *)rb->hdr + 2 * rb->block_size;
     rb->bufsz = rb->hdr->bufsz;
+    if (*rb->rptr >= rb->bufsz || *rb->wptr >= rb->bufsz ||
+        *rb->rptr % rb->block_size || *rb->wptr % rb->block_size)
+        return false;
     rb->ready = true;
+    printf("AFK: ep %x ring data %zx block %zx\n", epic->ep, rb->bufsz, rb->block_size);
+    iodev_console_flush();
 
     return true;
 }
@@ -243,7 +267,9 @@ static int afk_epic_poll(afk_epic_t *afk, int endpoint, bool block)
         case RBEP_RECV: {
             dma_rmb();
             struct afk_rb *rb = &epic->rx;
-            if (rb->hdr->rptr != rb->hdr->wptr) {
+            if (!rb->ready)
+                return -1;
+            if (rb->ready && (*rb->rptr) != (*rb->wptr)) {
                 if (endpoint == epic->ep)
                     return EPIC_DATA_READY;
                 else if (epic->recv_handler)
@@ -271,7 +297,7 @@ static int afk_epic_poll(afk_epic_t *afk, int endpoint, bool block)
 static int afk_epic_rx(afk_epic_ep_t *epic, struct afk_qe **qe)
 {
     struct afk_rb *rb = &epic->rx;
-    u32 rptr = rb->hdr->rptr;
+    u32 rptr = (*rb->rptr);
     struct afk_qe *hdr = rb->buf + rptr;
 
     if (hdr->magic != QE_MAGIC) {
@@ -286,7 +312,7 @@ static int afk_epic_rx(afk_epic_ep_t *epic, struct afk_qe **qe)
             printf("EPIC: bad queue entry magic!\n");
             return -1;
         }
-        rb->hdr->rptr = rptr;
+        (*rb->rptr) = rptr;
     }
 
     *qe = hdr;
@@ -298,10 +324,10 @@ static int afk_epic_tx(afk_epic_ep_t *epic, u32 channel, u32 type, void *data, s
 {
     struct afk_rb *rb = &epic->tx;
 
-    u32 rptr = rb->hdr->rptr;
-    u32 wptr = rb->hdr->wptr;
+    u32 rptr = (*rb->rptr);
+    u32 wptr = (*rb->wptr);
     struct afk_qe *hdr = rb->buf + wptr;
-    size_t buf_advance = ALIGN_UP(sizeof(struct afk_qe) + size, 1 << BLOCK_SHIFT);
+    size_t buf_advance = ALIGN_UP(sizeof(struct afk_qe) + size, rb->block_size);
 
     if (wptr < rptr && buf_advance >= rptr - wptr)
         goto buffer_full;
@@ -327,14 +353,14 @@ static int afk_epic_tx(afk_epic_ep_t *epic, u32 channel, u32 type, void *data, s
     }
 
     wptr += size;
-    wptr = ALIGN_UP(wptr, 1 << BLOCK_SHIFT);
+    wptr = ALIGN_UP(wptr, rb->block_size);
     if (wptr >= rb->bufsz)
         wptr = 0;
 
     memcpy(hdr + 1, data, size);
 
     dma_mb();
-    rb->hdr->wptr = wptr;
+    (*rb->wptr) = wptr;
     dma_wmb();
 
     struct rtkit_message msg = {
@@ -357,7 +383,7 @@ buffer_full:
 static void afk_epic_rx_ack(afk_epic_ep_t *epic)
 {
     struct afk_rb *rb = &epic->rx;
-    u32 rptr = rb->hdr->rptr;
+    u32 rptr = (*rb->rptr);
     struct afk_qe *hdr = rb->buf + rptr;
 
     if (hdr->magic != QE_MAGIC) {
@@ -366,22 +392,23 @@ static void afk_epic_rx_ack(afk_epic_ep_t *epic)
 
     dma_mb();
 
-    rptr = ALIGN_UP(rptr + sizeof(*hdr) + hdr->size, 1 << BLOCK_SHIFT);
+    rptr = ALIGN_UP(rptr + sizeof(*hdr) + hdr->size, rb->block_size);
     assert(rptr <= rb->bufsz);
     if (rptr == rb->bufsz)
         rptr = 0;
-    rb->hdr->rptr = rptr;
+    (*rb->rptr) = rptr;
 }
 
 int afk_epic_work(afk_epic_t *afk, int endpoint)
 {
     int i = 0;
+    unsigned int mailbox_budget = 16;
 
     while (i < 0x10) {
         afk_epic_ep_t *cur = afk->endpoint[i++];
         if (cur) {
             struct afk_rb *rb = &cur->rx;
-            if (rb->hdr->rptr != rb->hdr->wptr) {
+            if (rb->ready && (*rb->rptr) != (*rb->wptr)) {
                 if (cur->ep == endpoint) {
                     return EPIC_DATA_READY;
                 }
@@ -399,7 +426,8 @@ int afk_epic_work(afk_epic_t *afk, int endpoint)
                 }
             }
         }
-        if (rtkit_can_recv(afk->rtk)) {
+        if (mailbox_budget && rtkit_can_recv(afk->rtk)) {
+            mailbox_budget--;
             int ret = afk_epic_poll(afk, endpoint, false);
             if (ret < 0 || ret == EPIC_DATA_READY)
                 return ret;
@@ -493,9 +521,131 @@ static int afk_epic_handle_std_service(afk_epic_ep_t *epic, int channel, u8 cate
     return -1;
 }
 
+int afk_epic_command_start(afk_epic_ep_t *epic, int channel, u16 sub_type, const void *txbuf,
+                            size_t txsize, size_t response_capacity)
+{
+    if (!epic || !epic->v2 || epic->command_pending || epic->command_failed ||
+        channel <= 0 || channel > 0xffff || sub_type > 0xff ||
+        txsize > epic->txbuf.sz || response_capacity > epic->rxbuf.sz)
+        return -1;
+    size_t packet_size = 32 + txsize;
+    /* This path uses inline request/reply data. It does not expose unchecked
+     * firmware pointers or depend on the new memory-descriptor manager ABI.
+     */
+    if (packet_size + sizeof(struct afk_qe) + epic->tx.block_size >= epic->tx.bufsz)
+        return -1;
+    void *packet = calloc(packet_size, 1);
+    if (!packet)
+        return -1;
+    u8 seq = epic->seq++;
+    bool encoded = afk_v2_encode_command(packet, packet_size, channel, sub_type, seq,
+                                          txbuf, txsize, response_capacity, &packet_size);
+    int ret = encoded ? afk_epic_tx(epic, 0, TYPE_NOTIFY, packet, packet_size) : -1;
+    free(packet);
+    if (ret < 0) {
+        epic->command_failed = true;
+        return ret;
+    }
+    epic->command_pending = true;
+    epic->command_channel = channel;
+    epic->command_type = sub_type;
+    epic->command_seq = seq;
+    epic->command_capacity = response_capacity;
+    epic->command_deadline = timeout_calculate(2000000);
+    return 0;
+}
+
+int afk_epic_command_poll(afk_epic_ep_t *epic, void *rxbuf, size_t *rxsize, int *result)
+{
+    if (!epic || !epic->command_pending || !result || (rxsize && *rxsize && !rxbuf))
+        return -1;
+    int ret = afk_epic_work(epic->afk, epic->ep);
+    if (ret < 0)
+        goto failed;
+    /* Consume at most one endpoint packet per tick. No reply-wait loop. */
+    if (ret == EPIC_DATA_READY) {
+        struct afk_qe *msg;
+        if (afk_epic_rx(epic, &msg) < 0)
+            goto failed;
+        struct afk_v2_view view;
+        struct afk_v2_command_header reply;
+        const u8 *payload;
+        size_t size;
+        bool valid = afk_v2_decode(msg->data, msg->size, &view) &&
+                     afk_v2_decode_reply(&view, epic->command_channel, epic->command_type,
+                                         epic->command_seq, &reply, &payload, &size);
+        if (valid) {
+            ret = (s32)reply.value;
+            if (!ret && size > epic->command_capacity)
+                ret = -1;
+            if (!ret && rxsize) {
+                if (size > *rxsize)
+                    ret = -1;
+                else {
+                    if (size)
+                        memcpy(rxbuf, payload, size);
+                    *rxsize = size;
+                }
+            }
+            afk_epic_rx_ack(epic);
+            epic->command_pending = false;
+            epic->command_failed = ret != 0;
+            *result = ret;
+            return 1;
+        }
+        afk_epic_rx_ack(epic);
+    }
+    if (!timeout_expired(epic->command_deadline))
+        return 0;
+failed:
+    epic->command_pending = false;
+    epic->command_failed = true;
+    printf("AFK: V2 command failed/timed out; endpoint latched, no retry\n");
+    iodev_console_flush();
+    return -1;
+}
+
+int afk_epic_idle_poll(afk_epic_ep_t *epic)
+{
+    if (!epic || epic->command_pending || epic->command_failed)
+        return -1;
+    int ret = afk_epic_work(epic->afk, epic->ep);
+    if (ret == EPIC_DATA_READY) {
+        struct afk_qe *msg;
+        if (afk_epic_rx(epic, &msg) < 0)
+            return -1;
+        afk_epic_rx_ack(epic);
+    }
+    return ret < 0 ? ret : 0;
+}
+
+static int afk_v2_command(afk_epic_ep_t *epic, int channel, u16 sub_type, const void *txbuf,
+                           size_t txsize, void *rxbuf, size_t *rxsize)
+{
+    if (rxsize && *rxsize && !rxbuf)
+        return -1;
+    if (afk_epic_command_start(epic, channel, sub_type, txbuf, txsize, rxsize ? *rxsize : 0))
+        return -1;
+    int result;
+    while (true) {
+        int ret = afk_epic_command_poll(epic, rxbuf, rxsize, &result);
+        if (ret < 0)
+            return ret;
+        if (ret == 1) {
+            printf("AFK: V2 command %x ret %x inline reply %zx\n", sub_type, result,
+                   rxsize ? *rxsize : 0);
+            iodev_console_flush();
+            return result;
+        }
+    }
+}
+
 int afk_epic_command(afk_epic_ep_t *epic, int channel, u16 sub_type, void *txbuf, size_t txsize,
                      void *rxbuf, size_t *rxsize)
 {
+    if (epic->v2)
+        return afk_v2_command(epic, channel, sub_type, txbuf, txsize, rxbuf, rxsize);
+
     struct {
         struct epic_hdr hdr;
         struct epic_sub_hdr sub;
@@ -648,7 +798,7 @@ afk_epic_ep_t *afk_epic_start_ep(afk_epic_t *afk, int endpoint, const afk_epic_s
     while (!epic->started) {
         int ret = afk_epic_poll(epic->afk, endpoint, true);
         if (ret < 0)
-            break;
+            goto err;
         else if (ret > 0)
             printf("EPIC: received unexpected message during init\n");
     }
@@ -708,6 +858,7 @@ int afk_epic_start_interface(afk_epic_ep_t *epic, void *intf, int expected, size
                              size_t rxsize)
 {
     int services = 0;
+    unsigned int diagnostic_messages = 0;
     struct afk_qe *msg;
     struct epic_announce *announce;
 
@@ -739,10 +890,49 @@ int afk_epic_start_interface(afk_epic_ep_t *epic, void *intf, int expected, size
         if (ret < 0)
             return ret;
 
+        if (epic->ep == 0x23 && diagnostic_messages++ < 4) {
+            printf("AFK: announce candidate size %x channel %x type %x\n",
+                   msg->size, msg->channel, msg->type);
+            hexdump(msg, min((size_t)msg->size + sizeof(*msg), (size_t)128));
+            iodev_console_flush();
+        }
+
         if (msg->type != TYPE_NOTIFY && msg->type != TYPE_REPLY) {
             dprintf("AFK[ep:%02x]: got unexpected message type %d during iface start\n", epic->ep,
                     msg->type);
             afk_epic_rx_ack(epic);
+            continue;
+        }
+
+        /* macOS 27 DCP uses AFKEPV2, with an eight-byte transport
+         * header and sixteen-byte interface header, not legacy EPIC.
+         * Bind only its bounded, complete service announcement here.
+         */
+        struct afk_v2_view v2;
+        if (os_firmware.version == V27_0 && epic->ep == 0x23 &&
+            afk_v2_decode(msg->data, msg->size, &v2) &&
+            v2.interface.category == 0 && v2.interface.type == 0x11 &&
+            v2.payload_size >= sizeof(struct epic_announce) &&
+            memchr(v2.payload, 0, sizeof(struct epic_announce))) {
+            const char *name = (const char *)v2.payload;
+            const afk_epic_service_ops_t *ops = afk_match_service(epic, name);
+            if (!ops || epic->num_channels >= AFK_MAX_CHANNEL) {
+                afk_epic_rx_ack(epic);
+                continue;
+            }
+            afk_epic_service_t *service = &epic->services[epic->num_channels++];
+            service->enabled = true;
+            service->ops = ops;
+            service->intf = intf;
+            service->epic = epic;
+            service->channel = v2.header.interface_id;
+            epic->v2 = true;
+            ops->init(service, name, name, -1);
+            printf("AFK: V2 service %s interface %u\n", name, service->channel);
+            iodev_console_flush();
+            afk_epic_rx_ack(epic);
+            if (++services >= expected)
+                break;
             continue;
         }
 

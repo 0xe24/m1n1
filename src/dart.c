@@ -5,7 +5,9 @@
 #include "assert.h"
 #include "devicetree.h"
 #include "malloc.h"
+#include "iodev.h"
 #include "memory.h"
+#include "soc.h"
 #include "string.h"
 #include "utils.h"
 
@@ -141,7 +143,7 @@ static void dart_t8110_tlb_invalidate(dart_dev_t *dart)
             FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID) |
                 FIELD_PREP(DART_T8110_TLB_CMD_STREAM, dart->device));
 
-    if (poll32(dart->regs + DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_BUSY, 0, 100))
+    if (poll32(dart->regs + DART_T8110_TLB_CMD, DART_T8110_TLB_CMD_BUSY, 0, 100))
         printf("dart: DART_T8110_TLB_CMD_BUSY did not clear.\n");
 }
 
@@ -195,6 +197,11 @@ const struct dart_params dart_t8110 = {
 
 dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t type)
 {
+    bool trace = chip_id == T8142 && device == 23;
+    if (trace) {
+        printf("dart: M5 SID23 allocate descriptor for %lx\n", base);
+        iodev_console_flush();
+    }
     dart_dev_t *dart = calloc(1, sizeof(*dart));
     if (!dart)
         return NULL;
@@ -229,8 +236,16 @@ dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t
             set32(dart->regs + DART_T8020_ENABLED_STREAMS, BIT(device & 0x1f));
             break;
         case DART_T8110:
+            if (trace) {
+                printf("dart: M5 SID23 read PROTECT %lx\n", dart->regs + DART_T8110_PROTECT);
+                iodev_console_flush();
+            }
             if (read32(dart->regs + DART_T8110_PROTECT) & DART_T8110_PROTECT_TTBR_TCR)
                 dart->locked = true;
+            if (trace) {
+                printf("dart: M5 SID23 enable stream %lx\n", dart->regs + DART_T8110_ENABLE_STREAMS);
+                iodev_console_flush();
+            }
             write32(dart->regs + DART_T8110_ENABLE_STREAMS + 4 * (device >> 5), BIT(device & 0x1f));
             break;
     }
@@ -239,6 +254,10 @@ dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t
 
     if (dart->locked || keep_pts) {
         for (int i = 0; i < dart->params->ttbr_count; i++) {
+            if (trace) {
+                printf("dart: M5 SID23 read TTBR %lx\n", DART_TTBR(dart, i));
+                iodev_console_flush();
+            }
             u32 ttbr = read32(DART_TTBR(dart, i));
             if (ttbr & dart->params->ttbr_valid)
                 dart->l1[i] =
@@ -264,7 +283,15 @@ dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t
     if (!dart->locked && !keep_pts)
         write32(DART_TCR(dart), dart->params->tcr_enabled);
 
+    if (trace) {
+        printf("dart: M5 SID23 invalidate TLB\n");
+        iodev_console_flush();
+    }
     dart->params->tlb_invalidate(dart);
+    if (trace) {
+        printf("dart: M5 SID23 initialized\n");
+        iodev_console_flush();
+    }
     return dart;
 
 error:
@@ -276,6 +303,11 @@ error:
 
 dart_dev_t *dart_init_adt(const char *path, int instance, int device, bool keep_pts)
 {
+    bool trace = chip_id == T8142 && device == 23;
+    if (trace) {
+        printf("dart: M5 SID23 resolve ADT path %s\n", path);
+        iodev_console_flush();
+    }
     int dart_path[8];
     int node = adt_path_offset_trace(adt, path, dart_path);
     if (node < 0) {
@@ -284,6 +316,10 @@ dart_dev_t *dart_init_adt(const char *path, int instance, int device, bool keep_
     }
 
     u64 base;
+    if (trace) {
+        printf("dart: M5 SID23 resolve reg[%d]\n", instance);
+        iodev_console_flush();
+    }
     if (adt_get_reg(adt, dart_path, "reg", instance, &base, NULL) < 0) {
         printf("dart: Error getting DART %s base address.\n", path);
         return NULL;
@@ -291,6 +327,10 @@ dart_dev_t *dart_init_adt(const char *path, int instance, int device, bool keep_
 
     enum dart_type_t type;
     const char *type_s;
+    if (trace) {
+        printf("dart: M5 SID23 resolved %lx; check compatible\n", base);
+        iodev_console_flush();
+    }
 
     if (adt_is_compatible(adt, node, "dart,t8020")) {
         type = DART_T8020;

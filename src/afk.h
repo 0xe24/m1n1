@@ -47,5 +47,11 @@ int afk_epic_start_interface(afk_epic_ep_t *epic, void *intf, int expected, size
                              size_t outsize);
 int afk_epic_command(afk_epic_ep_t *epic, int channel, u16 sub_type, void *txbuf, size_t txsize,
                      void *rxbuf, size_t *rxsize);
+/* V2 only: one outstanding command. Poll returns 0 pending, 1 completed,
+ * -1 failure; a timeout/error latches the endpoint until reboot. */
+int afk_epic_command_start(afk_epic_ep_t *epic, int channel, u16 sub_type, const void *txbuf,
+                            size_t txsize, size_t response_capacity);
+int afk_epic_command_poll(afk_epic_ep_t *epic, void *rxbuf, size_t *rxsize, int *result);
+int afk_epic_idle_poll(afk_epic_ep_t *epic);
 
 #endif

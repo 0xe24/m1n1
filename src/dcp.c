@@ -7,6 +7,8 @@
 #include "dcp.h"
 #include "firmware.h"
 #include "malloc.h"
+#include "iodev.h"
+#include "soc.h"
 #include "pmgr.h"
 #include "rtkit.h"
 #include "smc.h"
@@ -24,6 +26,14 @@ struct adt_function_smc_gpio {
 
 static char dcp_pmgr_dev[16] = "DISP0_CPU0";
 static u32 dcp_die;
+
+static void dcp_phase(const char *stage)
+{
+    if (chip_id == T8142) {
+        printf("dcp: phase %s\n", stage);
+        iodev_console_flush();
+    }
+}
 
 static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg)
 {
@@ -176,24 +186,31 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
     if (!dcp)
         return NULL;
 
+    printf("dcp: attaching %s SID %u (preserve tables)\n", cfg->dcp_dart, sid);
+    dcp_phase("before dart-dcp");
     dcp->dart_dcp = dart_init_adt(cfg->dcp_dart, 0, sid, true);
     if (!dcp->dart_dcp) {
         printf("dcp: failed to initialize DCP DART\n");
         goto out_free;
     }
+    dcp_phase("dart-dcp ready");
     u64 vm_base = dart_vm_base(dcp->dart_dcp);
     dart_setup_pt_region(dcp->dart_dcp, cfg->dcp_dart, sid, vm_base);
 
+    printf("dcp: attaching %s SID 0 (preserve tables)\n", cfg->disp_dart);
+    dcp_phase("before dart-disp");
     dcp->dart_disp = dart_init_adt(cfg->disp_dart, 0, 0, true);
     if (!dcp->dart_disp) {
         printf("dcp: failed to initialize DISP DART\n");
         goto out_dart_dcp;
     }
+    dcp_phase("dart-disp ready");
     // set disp0's page tables at dart-dcp's vm-base
     dart_setup_pt_region(dcp->dart_disp, cfg->disp_dart, 0, vm_base);
 
     dcp->iovad_dcp = iovad_init(vm_base + 0x10000000, vm_base + 0x20000000);
 
+    dcp_phase("before firmware mappings");
     int ret = dcp_create_firmware_mappings(cfg, dcp);
     if (ret < 0) {
         printf("dcp: failed to create firmware mappings\n");
@@ -203,23 +220,34 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         pmgr_reset(dcp_die, dcp_pmgr_dev);
     }
 
+    dcp_phase("before ASC init");
     dcp->asc = asc_init(cfg->dcp);
     if (!dcp->asc) {
         printf("dcp: failed to initialize ASC\n");
         goto out_iovad;
     }
 
+    dcp_phase("before RTKit init");
     dcp->rtkit = rtkit_init("dcp", dcp->asc, dcp->dart_dcp, dcp->iovad_dcp, NULL, false);
     if (!dcp->rtkit) {
         printf("dcp: failed to initialize RTKit\n");
         goto out_iovad;
     }
 
+    /* The live J813 ADT omits asc-dram-mask; macOS 27 DCP needs bit 40
+     * on all host DVAs and EP3's two buffers (Linux-proven, NOTES 2026-11-02).
+     */
+    if (chip_id == T8142 && os_firmware.version == V27_0 &&
+        !rtkit_configure_boot(dcp->rtkit, BIT(40), 0x2c000, 0x8000))
+        goto out_iovad;
+
+    dcp_phase("before RTKit boot");
     if (!rtkit_boot(dcp->rtkit)) {
         printf("dcp: failed to boot RTKit\n");
         goto out_iovad;
     }
 
+    dcp_phase("before AFK init");
     dcp->afk = afk_epic_init(dcp->rtkit);
     if (!dcp->afk) {
         printf("dcp: failed to initialize AFK\n");
@@ -232,6 +260,7 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
             goto out_afk;
     }
 
+    dcp_phase("attach done");
     return dcp;
 
 out_afk:
